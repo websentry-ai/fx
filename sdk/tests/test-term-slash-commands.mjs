@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Unbound fork: a host keeps only some built-in slash commands.
 //
-// With slashCommands set, the picker offers only the kept commands and a
-// hidden one typed in full runs as an unknown command. Without it, every
-// built-in command stays.
+// With slashCommands set, the picker and /help offer only the kept commands,
+// /help shows no tab for a category with nothing kept, and every other
+// built-in typed in full runs as an unknown command (no picker opens for
+// /model, /provider or /login). Without it, every built-in command stays.
 //
 // Run: node --experimental-wasm-jspi sdk/tests/test-term-slash-commands.mjs
 import assert from "node:assert/strict";
@@ -21,6 +22,12 @@ if (!supportsJspi()) {
 }
 
 const wasm = await readFile(wasmPath);
+
+// Every built-in command name, read from the source so a new one is covered too.
+const commandsSource = await readFile(resolve(scriptDir, "../../src/builtins/commands.zig"), "utf8");
+const builtins = [...new Set([...commandsSource.matchAll(/\.command = "(\/[a-z-]+)"/g)].map((m) => m[1]))];
+assert.ok(builtins.length > 30, `found only ${builtins.length} built-in commands`);
+const demoKeep = ["help", "clear", "new", "mcp", "skills"];
 
 function fakeTerminal() {
   const decoder = new TextDecoder();
@@ -94,6 +101,35 @@ for (const slashCommands of [[], ["help", ""], ["/help clear"], "help", [1]]) {
   kept.runtime.write("/version\r");
   await kept.waitFor(/Unknown command/, "a hidden command typed in full is not unknown");
   kept.runtime.dispose?.();
+}
+
+{
+  // The Try It keep list: every other built-in is refused, not just hidden.
+  const demo = await start({ slashCommands: demoKeep });
+  await demo.waitFor(/Run \/help for commands/, "startup banner");
+  demo.terminal.screen = "";
+  demo.runtime.write("/help\r");
+  await demo.waitFor(/tab category/, "/help opens the help menu");
+  await demo.settle();
+  const header = demo.plain().split(/\r?\n/).find((line) => /Commands \d+/.test(line)) ?? "";
+  assert.match(header, /Commands 5\b/, `the help menu lists the 5 kept commands: ${header}`);
+  for (const empty of ["Account", "Model", "Appearance", "Workspace", "Media", "Agents", "Product"]) {
+    assert.doesNotMatch(header, new RegExp(`\\b${empty}\\b`), `/help shows the empty ${empty} tab: ${header}`);
+  }
+  demo.runtime.write("\x1b");
+  await demo.settle();
+
+  const refused = builtins
+    .filter((command) => !demoKeep.includes(command.slice(1)))
+    .concat(["/model x high", "/provider x", "/login x", "/setup"]);
+  for (const typed of refused) {
+    demo.terminal.screen = "";
+    demo.runtime.write(`${typed}\r`);
+    await demo.waitFor(/Unknown command/, `${typed} is refused as an unknown command`);
+    assert.doesNotMatch(demo.plain(), /Models \d|Providers \d|Models unavailable/, `${typed} opened a picker`);
+    await demo.settle();
+  }
+  demo.runtime.dispose?.();
 }
 
 {
