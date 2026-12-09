@@ -684,6 +684,9 @@ const App = struct {
             io_mod.getenv(builtin_commands.slash_commands_env),
             &app.host_slash_specs,
         );
+        app.input_runtime.picker.model_command = command_specs.registryHasKind(app.slashRegistry(), .model);
+        app.input_runtime.picker.provider_command = command_specs.registryHasKind(app.slashRegistry(), .provider);
+        app.input_runtime.picker.login_command = command_specs.registryHasKind(app.slashRegistry(), .login);
         if (launch.requested_resume) |target| {
             app.requested_resume = target;
             launch.requested_resume = null;

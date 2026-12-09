@@ -90,6 +90,10 @@ pub const InlineSlashQuery = struct {
 /// Owns layout-independent composer picker state. Call `deinit` with the
 /// allocator used by `beginModelPickerFlow`.
 pub const State = struct {
+    // Typed-command pickers the host keeps (FX_SLASH_COMMANDS); a hidden command's text opens none.
+    model_command: bool = true,
+    provider_command: bool = true,
+    login_command: bool = true,
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
     inline_picker_suppression: ?InlinePickerSuppression = null,
@@ -180,7 +184,7 @@ pub const State = struct {
         if (self.provider_picker_stage == .provider) return;
         if (self.rawProviderPickerQuery(editor) != null) return;
         const trimmed = editor.input.items[leadingWhitespaceLen(editor.input.items)..];
-        if (providerPickerPrefixLen(trimmed) == null) return;
+        if (self.providerPickerPrefixLen(trimmed) == null) return;
         self.clearProviderPickerFlow();
     }
 
@@ -238,6 +242,7 @@ pub const State = struct {
         const trim_start = leadingWhitespaceLen(items);
         const trimmed = items[trim_start..];
         const prefix = "/model ";
+        if (!self.model_command) return null;
         if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
 
         switch (self.model_picker_stage) {
@@ -269,7 +274,7 @@ pub const State = struct {
         const items = editor.input.items;
         const trim_start = leadingWhitespaceLen(items);
         const trimmed = items[trim_start..];
-        const prefix_len = providerPickerPrefixLen(trimmed) orelse return null;
+        const prefix_len = self.providerPickerPrefixLen(trimmed) orelse return null;
 
         const stage = self.provider_picker_stage;
         if (stage == .provider) return .{
@@ -368,7 +373,18 @@ pub const State = struct {
     }
 
     pub fn isModelShapedInput(self: *const State, editor: *const editor_state.State) bool {
-        return isBareModelCommandAtCursor(editor) or self.rawModelPickerQuery(editor) != null;
+        return self.bareModelCommandAtCursor(editor) or self.rawModelPickerQuery(editor) != null;
+    }
+
+    /// A bare `/model` at the cursor, when the host keeps /model.
+    pub fn bareModelCommandAtCursor(self: *const State, editor: *const editor_state.State) bool {
+        return self.model_command and isBareModelCommandAtCursor(editor);
+    }
+
+    fn providerPickerPrefixLen(self: *const State, trimmed: []const u8) ?usize {
+        const len = providerPrefixLen(trimmed) orelse return null;
+        const login = std.ascii.eqlIgnoreCase(trimmed[0..len], login_prefix);
+        return if (if (login) self.login_command else self.provider_command) len else null;
     }
 
     fn resetActiveModelPickerIndex(self: *State) void {
@@ -559,7 +575,7 @@ fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPic
     return skipPickerSpaces(trimmed, effort_end);
 }
 
-fn providerPickerPrefixLen(trimmed: []const u8) ?usize {
+fn providerPrefixLen(trimmed: []const u8) ?usize {
     for (provider_picker_prefixes) |prefix| {
         if (trimmed.len < prefix.len) continue;
         if (std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return prefix.len;
@@ -866,6 +882,26 @@ test "completion label filtering is trimmed and case insensitive" {
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqualStrings("High", matches[0]);
     try std.testing.expectEqualStrings("xhigh", matches[1]);
+}
+
+test "pickers stay closed for typed commands the host does not keep" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{ .model_command = false, .provider_command = false, .login_command = true };
+    defer state.deinit(alloc);
+
+    try editor.setText(alloc, "/model");
+    try std.testing.expect(!state.bareModelCommandAtCursor(&editor));
+    try editor.setText(alloc, "/model gpt");
+    try std.testing.expect(state.activeModelPickerQuery(&editor) == null);
+    try std.testing.expect(!state.isModelShapedInput(&editor));
+    try editor.setText(alloc, provider_prefix);
+    try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+    try editor.setText(alloc, "/setup ");
+    try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+    try editor.setText(alloc, login_prefix);
+    try std.testing.expect(state.activeProviderPickerQuery(&editor) != null);
 }
 
 test "provider picker opens on both command aliases and keeps the typed one" {

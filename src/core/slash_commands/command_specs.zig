@@ -200,6 +200,13 @@ pub fn keptSlashRegistry(registry: SlashRegistry, keep: []const u8, storage: []S
     return .{ .commands = storage[0..count] };
 }
 
+pub fn registryHasKind(registry: SlashRegistry, kind: SlashKind) bool {
+    for (registry.commands) |spec| {
+        if (spec.kind == kind) return true;
+    }
+    return false;
+}
+
 fn slashListNames(list: []const u8, spec: SlashSpec) bool {
     var names = std.mem.tokenizeAny(u8, list, ", \t\r\n");
     while (names.next()) |raw| {
@@ -232,16 +239,25 @@ pub const HelpMenu = struct {
         self.window_start = 0;
     }
 
-    pub fn cycleCategory(self: *HelpMenu, delta: i32) bool {
+    pub fn cycleCategory(self: *HelpMenu, registry: SlashRegistry, delta: i32) bool {
         if (!self.active or delta == 0) return false;
         const count: i32 = @intCast(std.meta.fields(SlashPresentationCategory).len + 1);
+        const step: i32 = if (delta > 0) 1 else -1;
+        var remaining: i32 = if (delta > 0) delta else -delta;
         var next: i32 = if (self.category) |category|
             @as(i32, @intCast(@intFromEnum(category))) + 1
         else
             0;
-        next += delta;
-        while (next < 0) next += count;
-        while (next >= count) next -= count;
+        while (remaining > 0) : (remaining -= 1) {
+            // Step past tabs whose category has no command in this registry; "All" (0) always shows.
+            var tries: i32 = 0;
+            while (tries < count) : (tries += 1) {
+                next += step;
+                if (next < 0) next += count;
+                if (next >= count) next -= count;
+                if (next == 0 or helpCategoryVisible(registry, @enumFromInt(next - 1))) break;
+            }
+        }
         self.category = if (next == 0)
             null
         else
@@ -436,6 +452,11 @@ pub fn helpCatalogCountForCategory(
         helpCatalogCategoryCount(registry, query, value)
     else
         helpCatalogCount(registry, query);
+}
+
+/// A /help tab shows only when its category has at least one command in the registry.
+pub fn helpCategoryVisible(registry: SlashRegistry, category: SlashPresentationCategory) bool {
+    return helpCatalogCategoryCount(registry, "", category) > 0;
 }
 
 pub fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, category: SlashPresentationCategory) usize {
@@ -1871,6 +1892,24 @@ test "child chat slash registry exposes only locally handled commands" {
     try std.testing.expect(child.matchExact("/models") == null);
     try std.testing.expect(matchesSlashExact(child, "/skills", .skills));
     try std.testing.expect(child.matchExact("/help") == null);
+}
+
+test "help tabs cycle only through categories with commands" {
+    var storage: [testSlashRegistry().commands.len]SlashSpec = undefined;
+    const kept = keptSlashRegistry(testSlashRegistry(), "help,clear", &storage);
+    var menu: HelpMenu = .{ .active = true };
+    var seen_null = false;
+    var steps: usize = 0;
+    while (steps < 4 * std.meta.fields(SlashPresentationCategory).len) : (steps += 1) {
+        const delta: i32 = if (steps % 2 == 0) 1 else -2;
+        try std.testing.expect(menu.cycleCategory(kept, delta));
+        if (menu.category) |category| {
+            try std.testing.expect(helpCategoryVisible(kept, category));
+        } else seen_null = true;
+    }
+    try std.testing.expect(seen_null);
+    try std.testing.expect(!helpCategoryVisible(kept, .account));
+    try std.testing.expect(!helpCategoryVisible(kept, .model));
 }
 
 test "kept slash registry limits help, completion and lookup to the kept commands" {

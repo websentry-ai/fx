@@ -94,7 +94,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Model query always owns this slot. Mid-turn bare `/model` does too;
             // idle bare `/model` still surfaces slash rows.
             if (comptime @hasField(App, "stream")) {
-                if (app.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return false;
+                if (app.stream.active and app.input_runtime.picker.bareModelCommandAtCursor(&app.input_runtime.edit_state)) return false;
             }
             return command_specs.slashCompletionPrefix(
                 app.slashRegistry(),
@@ -408,7 +408,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
-            if (app.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return true;
+            if (app.stream.active and app.input_runtime.picker.bareModelCommandAtCursor(&app.input_runtime.edit_state)) return true;
             return false;
         }
 
