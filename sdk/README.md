@@ -217,7 +217,11 @@ npm environment values go only to that server's sandboxed worker when it
 starts. A tool result reaches the model only after that tool is called.
 
 The npm path is not a full Node.js runtime. It supports JavaScript packages that
-work with the provided browser shims. It does not support Python, Docker, native
+work with the provided browser shims. The selected package and the MCP SDK v2
+packages it imports (`@modelcontextprotocol/server` and its siblings) are
+unpacked from npm and resolved with Node's export conditions, so servers on
+either SDK version start over stdio; other dependencies load as browser builds
+from esm.sh. It does not support Python, Docker, native
 addons, local executables, or arbitrary Node.js APIs. Remote servers must allow
 browser CORS; OAuth servers must support the browser flow.
 

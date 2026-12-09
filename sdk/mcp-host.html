@@ -20,8 +20,9 @@
 <script type="text/plain" id="server-worker">
 // One npm MCP server, run the way `npx` runs it: the package's published files
 // are unpacked onto an in-memory disk and loaded with their real file URLs; its
-// dependencies come from esm.sh; Node's fs is that disk; stdin/stdout are
-// postMessage.
+// dependencies come from esm.sh, except the MCP SDK's v2 packages, which are
+// unpacked too and resolved with Node's export conditions; Node's fs is that
+// disk; stdin/stdout are postMessage.
 const ESM = "https://esm.sh";
 const MAX_METADATA_BYTES = 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
@@ -31,14 +32,195 @@ const MAX_FILES = 4096;
 const BUILTINS = new Set(["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "perf_hooks", "process", "querystring", "readline", "sqlite", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]);
 // Node modules no browser can back. Importing one works; calling it throws.
 const NO_BROWSER = new Set(["child_process", "dns", "net", "sqlite", "tls", "v8", "vm", "worker_threads"]);
+// The MCP SDK v2 packages export a browser build whose stdio transport throws.
+// They are unpacked and resolved like Node does, so the server gets the Node
+// build and its stdio reads the patched process. The v1 SDK runs from esm.sh.
+const NODE_CONDITIONS = ["node", "import", "module-sync", "default"];
+const MAX_NODE_PACKAGES = 32;
+const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const SEMVER = "https://esm.sh/semver@7.8.6?target=es2022";
+const isNodeResolved = (name) => name.startsWith("@modelcontextprotocol/") && name !== "@modelcontextprotocol/sdk";
+
+function splitSpecifier(specifier) {
+  const parts = specifier.split("/");
+  const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const rest = specifier.slice(name.length);
+  return { name, subpath: rest ? `.${rest}` : "." };
+}
+
+// Node's PACKAGE_TARGET_RESOLVE for the given conditions; null when nothing matches.
+function exportTarget(target, conditions, star, bare = false) {
+  if (typeof target === "string") {
+    if (!target.startsWith("./") && !(bare && !target.startsWith(".") && !target.startsWith("/") && !target.includes(":"))) return null;
+    return star === undefined ? target : target.replaceAll("*", star);
+  }
+  if (Array.isArray(target)) {
+    for (const entry of target) {
+      const found = exportTarget(entry, conditions, star);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (target && typeof target === "object") {
+    for (const [key, value] of Object.entries(target)) {
+      if (conditions.includes(key)) {
+        const found = exportTarget(value, conditions, star, bare);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function matchMap(map, key, conditions, bare = false) {
+  if (Object.hasOwn(map, key) && !key.includes("*")) return exportTarget(map[key], conditions, undefined, bare);
+  let best;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf("*");
+    if (star === -1 || pattern.indexOf("*", star + 1) !== -1) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (key.length >= pattern.length && key.startsWith(prefix) && key.endsWith(suffix) && (!best || prefix.length > best.prefix.length)) {
+      best = { pattern, prefix, star: key.slice(prefix.length, key.length - suffix.length) };
+    }
+  }
+  return best ? exportTarget(map[best.pattern], conditions, best.star, bare) : null;
+}
+
+// The file a package exports for `subpath` ("." or "./x"), relative to the package.
+function resolveExports(manifest, subpath, conditions) {
+  const exports = manifest.exports;
+  if (exports === undefined || exports === null) {
+    if (subpath !== ".") return subpath;
+    return typeof manifest.main === "string" ? `./${manifest.main.replace(/^\.\//, "")}` : "./index.js";
+  }
+  const sugar = typeof exports === "string" || Array.isArray(exports) || !Object.keys(exports).some((key) => key.startsWith("."));
+  const found = matchMap(sugar ? { ".": exports } : exports, subpath, conditions);
+  if (!found) throw new Error(`${manifest.name} does not export ${subpath} for ${conditions.join(", ")}`);
+  return found;
+}
+
+// What a package's "#name" import maps to: a file relative to the package, or a bare specifier.
+function resolveImports(manifest, specifier, conditions) {
+  const found = manifest.imports && typeof manifest.imports === "object" ? matchMap(manifest.imports, specifier, conditions, true) : null;
+  if (!found) throw new Error(`${manifest.name} does not map ${specifier}`);
+  return found;
+}
+
+// The version of an abbreviated npm packument that `spec` (a dist-tag, version or range) picks.
+function pickVersion(packument, spec, semver) {
+  const tags = packument["dist-tags"] || {};
+  const versions = Object.keys(packument.versions || {});
+  const wanted = spec === "" || spec === "*" ? "latest" : spec;
+  const version = Object.hasOwn(tags, wanted) ? tags[wanted] : semver.maxSatisfying(versions, wanted);
+  if (!version || !packument.versions[version]) throw new Error(`${packument.name} has no version matching ${spec}`);
+  return packument.versions[version];
+}
 
 const blobUrl = (code) => URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
 
-function unavailable(name) {
+// A stub for a Node module no browser can back, with the named exports an
+// import asks for, so the import links and only a call fails.
+function unavailable(name, names = []) {
   return blobUrl(`const fail = () => { throw new Error("node:${name} is not available in a browser"); };
 const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
-export default stub;`);
+export default stub;
+${names.map((imported) => `export const ${imported} = stub;`).join("\n")}`);
 }
+
+// The names an import or re-export statement takes from a module: { a, b as c }.
+function importedNames(statement) {
+  const braces = /^\s*(?:import|export)\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^}]*)\}/.exec(statement);
+  if (!braces) return [];
+  return braces[1].split(",")
+    .map((part) => part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim())
+    .filter((imported) => /^[A-Za-z_$][\w$]*$/.test(imported) && imported !== "default");
+}
+
+// node:net in a browser: the address helpers and BlockList work (servers use
+// them to refuse private addresses); sockets and servers throw when used.
+const NET_SHIM = `const v4 = (s) => {
+  const parts = s.split(".");
+  if (parts.length !== 4) return null;
+  let n = 0n;
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255) return null;
+    n = (n << 8n) | BigInt(part);
+  }
+  return n;
+};
+const v6 = (s) => {
+  const zone = s.indexOf("%");
+  const halves = (zone === -1 ? s : s.slice(0, zone)).split("::");
+  if (halves.length > 2) return null;
+  const groups = (part, last) => {
+    if (part === "") return [];
+    const out = [];
+    const pieces = part.split(":");
+    for (let i = 0; i < pieces.length; i += 1) {
+      const piece = pieces[i];
+      if (last && i === pieces.length - 1 && piece.includes(".")) {
+        const n = v4(piece);
+        if (n === null) return null;
+        out.push(Number(n >> 16n), Number(n & 0xffffn));
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(piece)) {
+        out.push(parseInt(piece, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const head = groups(halves[0], halves.length === 1);
+  const tail = halves.length === 2 ? groups(halves[1], true) : [];
+  if (!head || !tail) return null;
+  const gap = 8 - head.length - tail.length;
+  if (halves.length === 2 ? gap < 1 : gap !== 0) return null;
+  return [...head, ...new Array(halves.length === 2 ? gap : 0).fill(0), ...tail].reduce((n, g) => (n << 16n) | BigInt(g), 0n);
+};
+const MAPPED = 0xffffn << 32n;
+export const isIPv4 = (s) => typeof s === "string" && v4(s) !== null;
+export const isIPv6 = (s) => typeof s === "string" && v6(s) !== null;
+export const isIP = (s) => (isIPv4(s) ? 4 : isIPv6(s) ? 6 : 0);
+const parse = (address, family = "ipv4") => {
+  const kind = String(family).toLowerCase();
+  const n = kind === "ipv6" ? v6(String(address)) : kind === "ipv4" ? v4(String(address)) : null;
+  if (n === null) throw new TypeError("Invalid " + kind + " address: " + address);
+  return [kind, n];
+};
+export class BlockList {
+  #rules = [];
+  addAddress(address, family) {
+    const [kind, n] = parse(address, family);
+    this.#rules.push([kind, n, n]);
+  }
+  addRange(start, end, family) {
+    const [kind, from] = parse(start, family);
+    const [, to] = parse(end, family);
+    if (from > to) throw new RangeError("the range start must not be after its end");
+    this.#rules.push([kind, from, to]);
+  }
+  addSubnet(network, prefix, family) {
+    const [kind, n] = parse(network, family);
+    const bits = kind === "ipv6" ? 128n : 32n;
+    if (!Number.isInteger(prefix) || prefix < 0 || BigInt(prefix) > bits) throw new RangeError("invalid prefix " + prefix);
+    const host = (1n << (bits - BigInt(prefix))) - 1n;
+    const base = n & (((1n << bits) - 1n) ^ host);
+    this.#rules.push([kind, base, base | host]);
+  }
+  check(address, family) {
+    const [kind, n] = parse(address, family);
+    const candidates = [[kind, n]];
+    if (kind === "ipv4") candidates.push(["ipv6", MAPPED | n]);
+    else if (n >> 32n === 0xffffn) candidates.push(["ipv4", n & 0xffffffffn]);
+    return this.#rules.some(([rule, from, to]) => candidates.some(([k, v]) => k === rule && v >= from && v <= to));
+  }
+}
+const fail = () => { throw new Error("node:net sockets are not available in a browser"); };
+export const Server = fail, Socket = fail, SocketAddress = fail, Stream = fail, connect = fail, createConnection = fail,
+  createServer = fail, getDefaultAutoSelectFamily = fail, getDefaultAutoSelectFamilyAttemptTimeout = fail,
+  setDefaultAutoSelectFamily = fail, setDefaultAutoSelectFamilyAttemptTimeout = fail;
+export default { isIP, isIPv4, isIPv6, BlockList, Server, Socket, SocketAddress, Stream, connect, createConnection, createServer };`;
 
 async function readBounded(stream, limit, label) {
   if (!stream) throw new Error(`${label} had no response body`);
@@ -140,7 +322,7 @@ async function start({ pkg, version, env, args }) {
   const envEntries = env && typeof env === "object" && !Array.isArray(env) ? Object.entries(env) : null;
   if (
     typeof pkg !== "string" ||
-    !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(pkg) ||
+    !PACKAGE_NAME.test(pkg) ||
     typeof version !== "string" ||
     version.length === 0 ||
     version.length > 256 ||
@@ -255,22 +437,82 @@ export function createRequire(from) {
 }
 export default { createRequire };`),
   };
-  const builtinUrl = (name) => shims[name] ?? (NO_BROWSER.has(name) ? unavailable(name) : `${ESM}/node/${name}.mjs`);
+  shims.net = blobUrl(NET_SHIM);
+  const stubs = new Map();
+  const builtinUrl = (name, statement = "") => {
+    if (shims[name]) return shims[name];
+    if (!NO_BROWSER.has(name)) return `${ESM}/node/${name}.mjs`;
+    const names = importedNames(statement);
+    const key = `${name}:${names.join(",")}`;
+    if (!stubs.has(key)) stubs.set(key, unavailable(name, names));
+    return stubs.get(key);
+  };
 
-  // Only the selected package is unpacked. JavaScript dependencies are loaded
-  // as browser ESM from esm.sh; native addons and incompatible Node APIs remain
-  // unsupported and fail when imported or called.
-  const dependencies =
-    manifest.dependencies && typeof manifest.dependencies === "object" && !Array.isArray(manifest.dependencies)
-      ? { ...manifest.dependencies }
-      : {};
-  if (Object.values(dependencies).some((version) => typeof version !== "string")) {
-    throw new Error(`${pkg} has invalid dependencies`);
-  }
-  const dependencyUrl = (specifier) => {
-    const parts = specifier.split("/");
-    const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
-    const range = dependencies[name] ? `@${encodeURIComponent(dependencies[name])}` : "";
+  // The selected package and the MCP SDK v2 packages it uses are unpacked.
+  // Other JavaScript dependencies are loaded as browser ESM from esm.sh; native
+  // addons and incompatible Node APIs remain unsupported and fail when imported
+  // or called.
+  const dependencyMap = (owner, field) => {
+    const map = owner[field];
+    if (map === undefined || map === null) return {};
+    if (typeof map !== "object" || Array.isArray(map) || Object.values(map).some((range) => typeof range !== "string")) {
+      throw new Error(`${owner.name || pkg} has invalid ${field}`);
+    }
+    return map;
+  };
+  const describe = (name, dir, owner) => ({
+    name,
+    dir,
+    manifest: owner,
+    dependencies: dependencyMap(owner, "dependencies"),
+    peers: dependencyMap(owner, "peerDependencies"),
+  });
+  const rootPackage = describe(pkg, root, manifest);
+  const packages = new Map([[pkg, Promise.resolve(rootPackage)]]);
+  const installed = [rootPackage];
+  const ownerOf = (file) => installed.find((entry) => file.startsWith(`${entry.dir}/`)) ?? rootPackage;
+  const rangeFor = (owner, name) =>
+    rootPackage.dependencies[name] ?? owner.dependencies[name] ?? owner.peers[name] ?? rootPackage.peers[name] ?? "latest";
+  let semver;
+  const install = (name, spec) => {
+    if (!packages.has(name)) {
+      if (packages.size > MAX_NODE_PACKAGES) throw new Error(`${pkg} needs more than ${MAX_NODE_PACKAGES} unpacked packages`);
+      packages.set(name, (async () => {
+        if (!PACKAGE_NAME.test(name)) throw new Error(`${name} is not a valid npm package name`);
+        if (/^[a-z]+:|[/\\]/.test(spec)) throw new Error(`${name}@${spec} is not an npm version`);
+        semver ??= (await import(SEMVER)).default;
+        const url = `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
+        let packument;
+        try {
+          const response = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" } });
+          if (!response.ok) throw new Error(`status ${response.status}`);
+          packument = JSON.parse(new TextDecoder().decode(await readBounded(response.body, MAX_METADATA_BYTES, `the ${name} metadata`)));
+        } catch (error) {
+          throw new Error(`${name}@${spec} metadata failed: ${error?.message || error}`);
+        }
+        const picked = pickVersion(packument, spec, semver);
+        if (!picked.dist || typeof picked.dist.tarball !== "string" || !picked.dist.tarball.startsWith("https://")) {
+          throw new Error(`${name}@${picked.version} returned an invalid tarball URL`);
+        }
+        const dir = `/node_modules/${name}`;
+        await unpackTarball(picked.dist.tarball, picked.dist.integrity, fs, dir);
+        let own;
+        try {
+          own = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8"));
+        } catch {
+          throw new Error(`${name} has no valid package.json`);
+        }
+        const entry = describe(name, dir, own);
+        installed.push(entry);
+        return entry;
+      })());
+    }
+    return packages.get(name);
+  };
+  const dependencyUrl = (owner, specifier) => {
+    const { name } = splitSpecifier(specifier);
+    const spec = owner.dependencies[name] ?? owner.peers[name] ?? rootPackage.dependencies[name];
+    const range = spec ? `@${encodeURIComponent(spec)}` : "";
     return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022`;
   };
   const resolveFile = (from, specifier) => {
@@ -280,14 +522,61 @@ export default { createRequire };`),
     }
     throw new Error(`cannot resolve ${specifier} from ${from}`);
   };
+  const packageFile = (entry, relative) => {
+    const file = path.resolve(entry.dir, relative);
+    if (!file.startsWith(`${entry.dir}/`)) throw new Error(`${entry.name} has an unsafe export path`);
+    if (file.endsWith(".cjs")) throw new Error(`${entry.name} resolves to CommonJS (${relative}), which the browser host cannot run`);
+    return file;
+  };
 
-  // The package's own files load from the disk, each with its real file URL.
+  // Where a specifier points from a file: a file on the disk, or a URL.
+  const locate = async (from, specifier, statement = "") => {
+    const owner = ownerOf(from);
+    if (specifier.startsWith("#")) {
+      const mapped = resolveImports(owner.manifest, specifier, NODE_CONDITIONS);
+      if (mapped.startsWith("./")) return { file: packageFile(owner, mapped) };
+      specifier = mapped;
+    }
+    const bare = specifier.replace(/^node:/, "");
+    if (specifier.startsWith(".") || specifier.startsWith("/")) return { file: resolveFile(from, specifier) };
+    if (BUILTINS.has(bare)) return { url: builtinUrl(bare, statement) };
+    const { name, subpath } = splitSpecifier(specifier);
+    if (!isNodeResolved(name)) return { url: dependencyUrl(owner, specifier) };
+    const dependency = await install(name, rangeFor(owner, name));
+    return { file: packageFile(dependency, resolveExports(dependency.manifest, subpath, NODE_CONDITIONS)) };
+  };
+  const onDisk = (specifier) =>
+    /^[./#]/.test(specifier) || (!BUILTINS.has(specifier.replace(/^node:/, "")) && isNodeResolved(splitSpecifier(specifier).name));
+
+  // A blob URL exists only once its code does, so an import cycle cannot name
+  // the module it returns to. The back edge imports a stand-in instead: one
+  // variable per export of that module, filled in from its namespace once it
+  // has run. A dynamic import of a file on the disk is resolved when it runs.
+  const readModule = (file) => {
+    const code = fs.readFileSync(file, "utf8");
+    return code.startsWith("#!") ? `//${code}` : code;
+  };
+  const standIns = new Map();
+  self.fillStandIn = new Map();
+  const standIn = (file) => {
+    if (!standIns.has(file)) {
+      const names = [...new Set(lexer.parse(readModule(file))[1].map((entry) => entry.n))]
+        .filter((name) => name === "default" || /^[A-Za-z_$][\w$]*$/.test(name));
+      const key = JSON.stringify(file);
+      standIns.set(file, blobUrl(`let ${["_", ...names.map((_, i) => `_${i}`)].join(", ")};
+export { ${names.map((name, i) => `_${i} as ${name}`).join(", ")} };
+self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JSON.stringify(name)}];`).join(" ")} });`));
+    }
+    return standIns.get(file);
+  };
+
+  // Unpacked files load from the disk, each with its real file URL.
   const loaded = new Map();
-  const load = (file) => {
+  const load = (file, chain = []) => {
     if (!loaded.has(file)) {
+      const next = [...chain, file];
       loaded.set(file, (async () => {
-        let code = fs.readFileSync(file, "utf8");
-        if (code.startsWith("#!")) code = `//${code}`;
+        const code = readModule(file);
         const [imports] = lexer.parse(code);
         let out = "";
         let cursor = 0;
@@ -300,20 +589,28 @@ export default { createRequire };`),
           }
           const specifier = entry.n;
           if (specifier === undefined) continue;
-          const bare = specifier.replace(/^node:/, "");
-          let target;
-          if (specifier.startsWith(".") || specifier.startsWith("/")) {
-            target = await load(resolveFile(file, specifier));
-          } else {
-            target = BUILTINS.has(bare) ? builtinUrl(bare) : dependencyUrl(specifier);
+          if (entry.d > -1 && entry.se > entry.ss && onDisk(specifier)) {
+            out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, ${JSON.stringify(specifier)})`;
+            cursor = entry.se;
+            continue;
           }
+          const where = await locate(file, specifier, entry.d === -1 ? code.slice(entry.ss, entry.se) : "");
+          const target = where.url ?? (next.includes(where.file) ? standIn(where.file) : await load(where.file, next));
           out += code.slice(cursor, entry.s) + (entry.d > -1 ? JSON.stringify(target) : target);
           cursor = entry.e;
         }
-        return blobUrl(out + code.slice(cursor));
+        out += code.slice(cursor);
+        if (standIns.has(file)) {
+          out += `\n;import(import.meta.url).then((ns) => self.fillStandIn.get(${JSON.stringify(file)})(ns));`;
+        }
+        return blobUrl(out);
       })());
     }
     return loaded.get(file);
+  };
+  self.importFromDisk = async (from, specifier) => {
+    const where = await locate(from, specifier);
+    return import(where.url ?? (await load(where.file)));
   };
 
   await import(await load(entryPath));
