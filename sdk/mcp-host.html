@@ -650,6 +650,9 @@ async function start({ pkg, version, env, args }) {
   if (!proc.argv0) own("argv0", "node");
   if (!proc.title) own("title", "node");
   if (!proc.release?.name) own("release", { name: "node", lts: "Krypton" });
+  // process.report as on glibc Linux; detect-libc and similar read its header.
+  const report = () => ({ header: { reportVersion: 3, nodejsVersion: nodeVersion, glibcVersionRuntime: "2.39", glibcVersionCompiler: "2.28", osName: "Linux", platform: proc.platform, arch: proc.arch }, javascriptStack: {}, sharedObjects: [], libuv: [], environmentVariables: proc.env });
+  own("report", { compact: false, directory: "", filename: "", signal: "SIGUSR2", reportOnFatalError: false, reportOnSignal: false, reportOnUncaughtException: false, excludeNetwork: true, getReport: report, writeReport: () => "" });
   proc.exit = (code) => self.postMessage({ type: "exit", code });
   proc.reallyExit = proc.exit;
   proc.abort = () => proc.exit(134);
@@ -700,6 +703,16 @@ async function start({ pkg, version, env, args }) {
 
   const { fs } = memfs.default.memfs({ "/tmp/.keep": "" }, "/");
   // memfs reads its stream classes through `this`, so a copy of fs (graceful-fs makes one) loses them.
+  // memfs file streams emit "open" but not Node's "ready" after it, which loggers await.
+  for (const Stream of new Set([fs.ReadStream, fs.WriteStream])) {
+    const emit = Stream?.prototype?.emit;
+    if (typeof emit !== "function") continue;
+    Stream.prototype.emit = function (event, ...args) {
+      const handled = emit.call(this, event, ...args);
+      if (event === "open") emit.call(this, "ready");
+      return handled;
+    };
+  }
   for (const name of ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream"]) {
     let value = fs[name];
     Object.defineProperty(fs, name, { get: () => value, set: (next) => { value = next; }, enumerable: true, configurable: true });
