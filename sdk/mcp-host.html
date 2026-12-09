@@ -30,13 +30,16 @@ const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_FILES = 16384;
 // One budget for every package a server unpacks, and for its registry lookups.
-const MAX_TOTAL_FILES = 65536;
+// The largest of 94 popular servers needs 319 packages, 23,601 files, 209 MB unpacked and 50 MB of metadata.
+const MAX_TOTAL_FILES = 32768;
 const MAX_TOTAL_UNPACKED_BYTES = 256 * 1024 * 1024;
-const MAX_PACKUMENTS = 1024;
-const MAX_PACKAGES = 1024;
+const MAX_PACKUMENTS = 512;
+const MAX_PACKAGES = 512;
 const MAX_PACKUMENT_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_PACKUMENT_BYTES = 96 * 1024 * 1024;
 let totalFiles = 0;
 let totalBytes = 0;
+let totalPackumentBytes = 0;
 const BUILTINS = new Set(["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "perf_hooks", "process", "querystring", "readline", "sqlite", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]);
 // More Node modules. esm.sh may not polyfill each one, so a failed load gives
 // the module's names as stubs that throw when used.
@@ -53,7 +56,9 @@ const REQUIRE_CONDITIONS = ["node", "require", "module-sync", "default"];
 const BROWSER_CONDITIONS = ["worker", "browser", "import", "module", "default"];
 const BROWSER_REQUIRE_CONDITIONS = ["worker", "browser", "require", "default"];
 const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const SEMVER = "https://esm.sh/semver@7.8.6?target=es2022";
+// semver picks the version of every dependency, so it comes from npm with a pinned hash, not from esm.sh.
+const SEMVER_TARBALL = "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz";
+const SEMVER_INTEGRITY = "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==";
 const isNodeResolved = (name) => name.startsWith("@modelcontextprotocol/");
 
 function splitSpecifier(specifier) {
@@ -516,6 +521,29 @@ async function unpackTarball(url, integrity, fs, root) {
     "the unpacked npm package",
   );
   unpackTar(tar, fs, root);
+}
+
+// semver's CommonJS files, run from memory with relative requires only (it has no dependencies).
+async function loadSemver() {
+  const files = new Map();
+  const sink = { mkdirSync() {}, writeFileSync: (path, data) => files.set(path, new TextDecoder().decode(data)) };
+  await unpackTarball(SEMVER_TARBALL, SEMVER_INTEGRITY, sink, "");
+  const cache = new Map();
+  const load = (path) => {
+    if (cache.has(path)) return cache.get(path).exports;
+    const module = { exports: {} };
+    cache.set(path, module);
+    const require = (specifier) => {
+      if (!specifier.startsWith(".")) throw new Error(`semver requires ${specifier}`);
+      const base = new URL(specifier, `file://${path}`).pathname;
+      const found = [base, `${base}.js`, `${base}.json`, `${base}/index.js`].find((candidate) => files.has(candidate));
+      if (!found) throw new Error(`semver has no ${specifier} from ${path}`);
+      return found.endsWith(".json") ? JSON.parse(files.get(found)) : load(found);
+    };
+    new Function("exports", "require", "module", files.get(path))(module.exports, require, module);
+    return module.exports;
+  };
+  return load("/index.js");
 }
 
 async function start({ pkg, version, env, args }) {
@@ -1181,7 +1209,16 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
         try {
           const response = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" } });
           if (!response.ok) throw new Error(`status ${response.status}`);
-          return JSON.parse(new TextDecoder().decode(await readBounded(response.body, MAX_PACKUMENT_BYTES, `the ${name} metadata`)));
+          const bytes = await readBounded(response.body, MAX_PACKUMENT_BYTES, `the ${name} metadata`);
+          totalPackumentBytes += bytes.byteLength;
+          if (totalPackumentBytes > MAX_TOTAL_PACKUMENT_BYTES) throw new Error(`the MCP server's npm metadata exceeds ${MAX_TOTAL_PACKUMENT_BYTES} bytes in total`);
+          const full = JSON.parse(new TextDecoder().decode(bytes));
+          // Only what picking and downloading a version reads is kept for later lookups.
+          const versions = Object.create(null);
+          for (const [version, manifest] of Object.entries(full?.versions || {})) {
+            versions[version] = { version: manifest?.version, dist: { tarball: manifest?.dist?.tarball, integrity: manifest?.dist?.integrity } };
+          }
+          return { name: full?.name, "dist-tags": full?.["dist-tags"], versions };
         } catch (error) {
           throw new Error(`${name} metadata failed: ${error?.message || error}`);
         }
@@ -1255,12 +1292,13 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
           throw Object.assign(new Error(`Cannot find package '${name}' imported from ${owner.dir}`), { code: "MODULE_NOT_FOUND" });
         }
         const { real, range } = parseSpec(name, spec);
-        semver ??= (await import(SEMVER)).default;
+        semver ??= loadSemver();
         const wanted = range === "" || range === "*" ? "latest" : range;
+        const ranges = await semver;
         for (const entry of versionsOf.get(name) ?? []) {
-          if (entry.manifest.name === real && semver.validRange(wanted) && semver.satisfies(entry.version, wanted)) return entry;
+          if (entry.manifest.name === real && ranges.validRange(wanted) && ranges.satisfies(entry.version, wanted)) return entry;
         }
-        return installVersion(name, real, pickVersion(await packumentOf(real), range, semver));
+        return installVersion(name, real, pickVersion(await packumentOf(real), range, ranges));
       })();
       const record = { promise };
       promise.then((entry) => { record.entry = entry; }, () => {});
