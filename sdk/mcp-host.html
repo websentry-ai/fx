@@ -29,6 +29,12 @@ const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_FILES = 16384;
+// One budget for every package a server unpacks, and for its registry lookups.
+const MAX_TOTAL_FILES = 32768;
+const MAX_TOTAL_UNPACKED_BYTES = 256 * 1024 * 1024;
+const MAX_PACKUMENTS = 128;
+let totalFiles = 0;
+let totalBytes = 0;
 const BUILTINS = new Set(["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "perf_hooks", "process", "querystring", "readline", "sqlite", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]);
 // More Node modules. esm.sh may not polyfill each one, so a failed load gives
 // the module's names as stubs that throw when used.
@@ -352,8 +358,13 @@ function unpackTar(tar, fs, root) {
       }
       fileCount += 1;
       payloadBytes += size;
+      totalFiles += 1;
+      totalBytes += size;
       if (fileCount > MAX_FILES || payloadBytes > MAX_UNPACKED_BYTES) {
         throw new Error("the npm package contains too many files or bytes");
+      }
+      if (totalFiles > MAX_TOTAL_FILES || totalBytes > MAX_TOTAL_UNPACKED_BYTES) {
+        throw new Error("the MCP server's packages contain too many files or bytes in total");
       }
       const target = `${root}/${path}`;
       fs.mkdirSync(target.replace(/\/[^/]+$/, ""), { recursive: true });
@@ -601,6 +612,7 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
   const packuments = new Map();
   const packumentOf = (name) => {
     if (!packuments.has(name)) {
+      if (packuments.size >= MAX_PACKUMENTS) return Promise.reject(new Error(`more than ${MAX_PACKUMENTS} npm metadata lookups`));
       packuments.set(name, (async () => {
         if (!PACKAGE_NAME.test(name)) throw new Error(`${name} is not a valid npm package name`);
         const url = `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
