@@ -67,6 +67,10 @@ const fs = {
 };
 unpackTar(tarEntry("package/bin/server.js", "ok"), fs, "/node_modules/server");
 assert.deepEqual(writes, [["/node_modules/server/bin/server.js", "ok"]]);
+writes.length = 0;
+unpackTar(tarEntry("./package/./lib/dot.js", "dot"), fs, "/node_modules/server");
+assert.deepEqual(writes, [["/node_modules/server/lib/dot.js", "dot"]], "tarballs with ./ entries unpack");
+assert.throws(() => unpackTar(tarEntry("/etc/passwd", "no"), fs, "/node_modules/server"), /unsafe file path/);
 assert.throws(
   () => unpackTar(tarEntry("package/../../secret", "no"), fs, "/node_modules/server"),
   /unsafe file path/,
@@ -123,7 +127,7 @@ assert.throws(() => resolveExports({ name: "bad", exports: { ".": "../escape.js"
 assert.equal(resolveImports(sdkManifest, "#shims", nodeConditions), "./dist/shimsNode.mjs");
 assert.equal(resolveImports(sdkManifest, "#dep", nodeConditions), "zod");
 assert.equal(isNodeResolved("@modelcontextprotocol/server"), true);
-assert.equal(isNodeResolved("@modelcontextprotocol/sdk"), false, "the v1 SDK keeps running from esm.sh");
+assert.equal(isNodeResolved("@modelcontextprotocol/sdk"), true, "the v1 SDK loads from npm with Node conditions too");
 assert.equal(isNodeResolved("zod"), false);
 assert.equal(JSON.stringify(splitSpecifier("@modelcontextprotocol/server/stdio")), JSON.stringify({ name: "@modelcontextprotocol/server", subpath: "./stdio" }));
 assert.equal(JSON.stringify(splitSpecifier("zod")), JSON.stringify({ name: "zod", subpath: "." }));
