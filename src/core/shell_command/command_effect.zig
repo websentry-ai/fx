@@ -494,6 +494,11 @@ fn planPrintf(
         return .{ .approval_required = .unsupported_argument };
     };
     if (words.len - 2 != conversions) return .{ .approval_required = .unsupported_argument };
+    // Some printf builds (uutils coreutils, the default on Ubuntu 26.04) read
+    // --help and --version anywhere, while the shell builtin prints them as data.
+    for (words[2..]) |operand| {
+        if (std.mem.startsWith(u8, operand, "--")) return .{ .approval_required = .unsupported_argument };
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(alloc, policy.executable);
@@ -1097,7 +1102,7 @@ test "planner admits the reviewed direct command matrix" {
         "printf 'hello\\n'",
         "printf x",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-leading'",
         "printf '%s%s' one two",
         "printf '$(touch x)'",
         "pwd",
@@ -1204,6 +1209,9 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "printf ''", .reason = .unsupported_argument },
         .{ .command = "printf '' x", .reason = .unsupported_argument },
         .{ .command = "printf --help", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--help'", .reason = .unsupported_argument },
+        .{ .command = "printf '%s%s' x --version", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' --", .reason = .unsupported_argument },
         .{ .command = "printf --", .reason = .unsupported_argument },
         .{ .command = "printf %q x", .reason = .unsupported_argument },
         .{ .command = "printf %b '\\x41'", .reason = .unsupported_argument },
@@ -1558,7 +1566,7 @@ test "planner native printf forms match shell-visible execution" {
         "printf x",
         "printf 'hello\\n'",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-leading'",
         "printf '%s%s' one two",
         "printf '%s' 'caf\u{00e9}'",
     };
