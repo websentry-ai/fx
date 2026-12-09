@@ -10,7 +10,7 @@ const workerSource = html.match(/<script type="text\/plain" id="server-worker">(
 assert.ok(workerSource, "MCP worker source is present");
 // Chrome leaves Web Crypto out of a worker started from an opaque origin's blob: URL, so workers start from data: URLs.
 assert.match(html, /const workerSource = `data:text\/javascript;charset=utf-8,\$\{encodeURIComponent\(/, "workers start from a data: URL");
-assert.match(html, /worker-src data: blob:/, "the host CSP allows data: workers");
+assert.match(html, /worker-src data:">/, "the host CSP allows data: workers and nothing else");
 
 const context = vm.createContext({
   Blob,
