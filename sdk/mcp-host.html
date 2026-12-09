@@ -28,14 +28,19 @@ const MAX_METADATA_BYTES = 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
-const MAX_FILES = 4096;
+const MAX_FILES = 16384;
 const BUILTINS = new Set(["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "perf_hooks", "process", "querystring", "readline", "sqlite", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]);
+// More Node modules. esm.sh may not polyfill each one, so a failed load gives
+// the module's names as stubs that throw when used.
+const MORE_BUILTINS = new Set(["assert/strict", "cluster", "console", "constants", "dgram", "diagnostics_channel", "dns/promises", "domain", "http2", "inspector", "path/posix", "path/win32", "punycode", "readline/promises", "repl", "stream/consumers", "stream/promises", "stream/web", "sys", "timers/promises", "trace_events", "util/types", "wasi"]);
+for (const name of MORE_BUILTINS) BUILTINS.add(name);
 // Node modules no browser can back. Importing one works; calling it throws.
 const NO_BROWSER = new Set(["child_process", "dns", "net", "sqlite", "tls", "v8", "vm", "worker_threads"]);
 // The MCP SDK v2 packages export a browser build whose stdio transport throws.
 // They are unpacked and resolved like Node does, so the server gets the Node
 // build and its stdio reads the patched process. The v1 SDK runs from esm.sh.
 const NODE_CONDITIONS = ["node", "import", "module-sync", "default"];
+const REQUIRE_CONDITIONS = ["node", "require", "module-sync", "default"];
 const MAX_NODE_PACKAGES = 32;
 const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 const SEMVER = "https://esm.sh/semver@7.8.6?target=es2022";
@@ -122,15 +127,70 @@ const blobUrl = (code) => URL.createObjectURL(new Blob([code], { type: "text/jav
 // A stub for a Node module no browser can back, with the named exports an
 // import asks for, so the import links and only a call fails.
 function unavailable(name, names = []) {
-  return blobUrl(`const fail = () => { throw new Error("node:${name} is not available in a browser"); };
+  return blobUrl(`const fail = function () { throw new Error("node:${name} is not available in a browser"); };
 const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
 export default stub;
 ${names.map((imported) => `export const ${imported} = stub;`).join("\n")}`);
 }
 
+// A Node module esm.sh may not polyfill: its names come from esm.sh when it
+// loads, and are stubs that throw when used when it does not.
+function maybeAvailable(name, names = []) {
+  return blobUrl(`let m = null;
+try { m = await import(${JSON.stringify(`${ESM}/node/${name}.mjs`)}); } catch {}
+const fail = function () { throw new Error("node:${name} is not available in a browser"); };
+const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
+const d = m ? (m.default ?? m) : stub;
+export default d;
+${names.map((imported) => `export const ${imported} = m ? (m.${imported} ?? d.${imported}) : stub;`).join("\n")}`);
+}
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+
+// require() of an ES module namespace: what CommonJS code expects to get.
+function interop(namespace) {
+  const value = namespace.default;
+  if (value === undefined) return namespace;
+  const names = Object.keys(namespace).filter((key) => key !== "default" && key !== "__esModule");
+  if (names.length === 0) return value;
+  if (value !== null && (typeof value === "object" || typeof value === "function") && names.every((key) => key in value)) return value;
+  return namespace;
+}
+
+// node:diagnostics_channel: channels work; nothing outside the server subscribes.
+const DIAGNOSTICS_CHANNEL_SHIM = `const channels = new Map();
+export class Channel {
+  constructor(name) { this.name = name; this.subscribers = []; }
+  get hasSubscribers() { return this.subscribers.length > 0; }
+  subscribe(fn) { this.subscribers.push(fn); }
+  unsubscribe(fn) { const i = this.subscribers.indexOf(fn); if (i === -1) return false; this.subscribers.splice(i, 1); return true; }
+  publish(message) { for (const fn of [...this.subscribers]) fn(message, this.name); }
+  bindStore() {}
+  unbindStore() { return false; }
+  runStores(data, fn, thisArg, ...args) { return fn.apply(thisArg, args); }
+}
+export const channel = (name) => { if (!channels.has(name)) channels.set(name, new Channel(name)); return channels.get(name); };
+export const hasSubscribers = (name) => channel(name).hasSubscribers;
+export const subscribe = (name, fn) => channel(name).subscribe(fn);
+export const unsubscribe = (name, fn) => channel(name).unsubscribe(fn);
+export const tracingChannel = (name) => {
+  const events = ["start", "end", "asyncStart", "asyncEnd", "error"];
+  const traced = Object.fromEntries(events.map((event) => [event, typeof name === "string" ? channel("tracing:" + name + ":" + event) : name[event]]));
+  return {
+    ...traced,
+    get hasSubscribers() { return events.some((event) => traced[event].hasSubscribers); },
+    subscribe(handlers) { for (const event of events) if (handlers[event]) traced[event].subscribe(handlers[event]); },
+    unsubscribe(handlers) { for (const event of events) if (handlers[event]) traced[event].unsubscribe(handlers[event]); return true; },
+    traceSync(fn, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+    tracePromise(fn, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+    traceCallback(fn, position, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+  };
+};
+export default { Channel, channel, hasSubscribers, subscribe, unsubscribe, tracingChannel };`;
+
 // The names an import or re-export statement takes from a module: { a, b as c }.
 function importedNames(statement) {
-  const braces = /^\s*(?:import|export)\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^}]*)\}/.exec(statement);
+  const braces = /^\s*(?:import|export)\s*(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^}]*)\}/.exec(statement);
   if (!braces) return [];
   return braces[1].split(",")
     .map((part) => part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim())
@@ -216,7 +276,7 @@ export class BlockList {
     return this.#rules.some(([rule, from, to]) => candidates.some(([k, v]) => k === rule && v >= from && v <= to));
   }
 }
-const fail = () => { throw new Error("node:net sockets are not available in a browser"); };
+const fail = function () { throw new Error("node:net sockets are not available in a browser"); };
 export const Server = fail, Socket = fail, SocketAddress = fail, Stream = fail, connect = fail, createConnection = fail,
   createServer = fail, getDefaultAutoSelectFamily = fail, getDefaultAutoSelectFamilyAttemptTimeout = fail,
   setDefaultAutoSelectFamily = fail, setDefaultAutoSelectFamilyAttemptTimeout = fail;
@@ -345,36 +405,95 @@ async function start({ pkg, version, env, args }) {
   ]);
   await lexer.init;
 
-  const output = (kind) => Object.assign(new EventEmitter(), {
+  // stdio has the parts of Node's streams that libraries check for (loggers
+  // that take process.stderr as a stream, pipes into stdout).
+  const output = (kind, fd) => Object.assign(new EventEmitter(), {
+    fd,
     isTTY: false,
+    writable: true,
+    destroyed: false,
+    writableLength: 0,
+    writableHighWaterMark: 16384,
+    writableNeedDrain: false,
+    _writableState: { objectMode: false, length: 0, ended: false },
     write(chunk, encoding, callback) {
       self.postMessage({ type: kind, text: typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk) });
       (typeof encoding === "function" ? encoding : callback)?.();
       return true;
     },
+    _write(chunk, encoding, callback) { this.write(chunk, encoding, callback); },
+    end(chunk, encoding, callback) {
+      if (typeof chunk === "function") return chunk();
+      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+      (typeof encoding === "function" ? encoding : callback)?.();
+      return this;
+    },
+    cork() {},
+    uncork() {},
+    setDefaultEncoding() { return this; },
+    pipe(destination) { return destination; },
+    hasColors() { return false; },
+    getColorDepth() { return 1; },
   });
   const stdin = Object.assign(new EventEmitter(), {
+    fd: 0,
     isTTY: false,
+    readable: true,
+    destroyed: false,
+    _readableState: { objectMode: false, flowing: null, ended: false },
     resume() { return this; },
     pause() { return this; },
+    read() { return null; },
     setEncoding() { return this; },
+    setRawMode() { return this; },
+    ref() { return this; },
+    unref() { return this; },
+    pipe(destination) {
+      this.on("data", (chunk) => destination.write(chunk));
+      return destination;
+    },
+    _read() {},
   });
   // Every esm.sh polyfill shares this one process object, so patching it here
   // is what the server's StdioServerTransport reads.
-  for (const [name, value] of [["stdin", stdin], ["stdout", output("stdout")], ["stderr", output("stderr")]]) {
+  for (const [name, value] of [["stdin", stdin], ["stdout", output("stdout", 1)], ["stderr", output("stderr", 2)]]) {
     Object.defineProperty(proc, name, { value, configurable: true });
   }
   globalThis.process = proc;
+  // As in Node, console.error and console.warn write to stderr, which the page
+  // shows; console.log stays in the worker's console so stdout carries only
+  // the protocol.
+  const formatValue = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Error) return value.stack || String(value);
+    try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
+  };
+  const toStderr = (...values) => proc.stderr.write(`${values.map(formatValue).join(" ")}\n`);
+  globalThis.console = { ...globalThis.console, error: toStderr, warn: toStderr, trace: toStderr };
   globalThis.Buffer = Buffer;
   globalThis.global = globalThis;
   proc.env = { ...env };
+  if (!proc.version) proc.version = "v22.12.0";
+  if (!proc.versions?.node) proc.versions = { ...proc.versions, node: proc.version.replace(/^v/, "") };
   proc.exit = (code) => self.postMessage({ type: "exit", code });
   // A server may do other work before it listens on stdin; hold its input until it does.
   const pending = [];
   const flush = () => {
     while (pending.length > 0 && stdin.listenerCount("data") > 0) stdin.emit("data", Buffer.from(pending.shift()));
   };
-  stdin.on("newListener", (event) => event === "data" && queueMicrotask(flush));
+  // A server is started once it reads stdin, even when its module never
+  // finishes (a top-level await that runs for the life of the server).
+  let started = false;
+  const markStarted = () => {
+    if (started) return;
+    started = true;
+    self.postMessage({ type: "started" });
+  };
+  stdin.on("newListener", (event) => {
+    if (event !== "data") return;
+    queueMicrotask(flush);
+    queueMicrotask(markStarted);
+  });
   self.writeStdin = (line) => {
     pending.push(line);
     flush();
@@ -421,30 +540,34 @@ async function start({ pkg, version, env, args }) {
   if (!entryPath.startsWith(`${root}/`)) throw new Error(`${pkg} has an unsafe command path`);
   proc.argv = ["node", entryPath, ...args];
 
+  const processNames = [...new Set([...Object.keys(proc), "argv", "env", "platform", "version", "versions", "arch", "pid", "ppid",
+    "title", "execArgv", "execPath", "exitCode", "release", "features", "config", "cwd", "chdir", "exit", "nextTick", "hrtime",
+    "uptime", "memoryUsage", "cpuUsage", "emitWarning", "umask", "kill", "on", "once", "off", "emit", "addListener",
+    "removeListener", "removeAllListeners", "listeners", "stdin", "stdout", "stderr"])]
+    .filter((name) => IDENTIFIER.test(name) && name !== "default");
   const fsKeys = Object.keys(fs).filter((key) => /^[A-Za-z_$][\w$]*$/.test(key));
   const shims = {
     fs: blobUrl(`const fs = self.memoryDisk; export default fs;\n${fsKeys.map((k) => `export const ${k} = fs.${k};`).join("\n")}`),
     "fs/promises": blobUrl(`const p = self.memoryDisk.promises; export default p;\n${Object.keys(fs.promises).map((k) => `export const ${k} = p.${k};`).join("\n")}`),
-    // createRequire can read JSON off the disk, which is how packages find their own version.
-    module: blobUrl(`import path from "${ESM}/node/path.mjs";
-export function createRequire(from) {
-  const base = path.dirname(String(from).replace(/^file:\\/\\//, ""));
-  return (id) => {
-    const file = id.startsWith("/") ? id : path.join(base, id);
-    if (file.endsWith(".json")) return JSON.parse(self.memoryDisk.readFileSync(file, "utf8"));
-    throw new Error("require(" + id + ") of code is not supported in a browser");
-  };
-}
-export default { createRequire };`),
+    // createRequire gives the host's CommonJS require, rooted at that file.
+    module: blobUrl(`export const createRequire = (from) => self.createRequire(from);
+export const builtinModules = ${JSON.stringify([...BUILTINS])};
+export const isBuiltin = (id) => builtinModules.includes(String(id).replace(/^node:/, ""));
+export default { createRequire, builtinModules, isBuiltin };`),
+    // The shared process, with its properties as named exports too.
+    process: blobUrl(`const p = globalThis.process;
+export default p;
+${processNames.map((name) => `export const ${name} = typeof p.${name} === "function" ? Object.assign(p.${name}.bind(p), p.${name}) : p.${name};`).join("\n")}`),
+    diagnostics_channel: blobUrl(DIAGNOSTICS_CHANNEL_SHIM),
   };
   shims.net = blobUrl(NET_SHIM);
   const stubs = new Map();
   const builtinUrl = (name, statement = "") => {
     if (shims[name]) return shims[name];
-    if (!NO_BROWSER.has(name)) return `${ESM}/node/${name}.mjs`;
+    if (!NO_BROWSER.has(name) && !MORE_BUILTINS.has(name)) return `${ESM}/node/${name}.mjs`;
     const names = importedNames(statement);
     const key = `${name}:${names.join(",")}`;
-    if (!stubs.has(key)) stubs.set(key, unavailable(name, names));
+    if (!stubs.has(key)) stubs.set(key, NO_BROWSER.has(name) ? unavailable(name, names) : maybeAvailable(name, names));
     return stubs.get(key);
   };
 
@@ -470,27 +593,38 @@ export default { createRequire };`),
   const rootPackage = describe(pkg, root, manifest);
   const packages = new Map([[pkg, Promise.resolve(rootPackage)]]);
   const installed = [rootPackage];
+  const installedNames = new Map([[pkg, rootPackage]]);
   const ownerOf = (file) => installed.find((entry) => file.startsWith(`${entry.dir}/`)) ?? rootPackage;
   const rangeFor = (owner, name) =>
     rootPackage.dependencies[name] ?? owner.dependencies[name] ?? owner.peers[name] ?? rootPackage.peers[name] ?? "latest";
   let semver;
+  const packuments = new Map();
+  const packumentOf = (name) => {
+    if (!packuments.has(name)) {
+      packuments.set(name, (async () => {
+        if (!PACKAGE_NAME.test(name)) throw new Error(`${name} is not a valid npm package name`);
+        const url = `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
+        try {
+          const response = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" } });
+          if (!response.ok) throw new Error(`status ${response.status}`);
+          return JSON.parse(new TextDecoder().decode(await readBounded(response.body, MAX_METADATA_BYTES, `the ${name} metadata`)));
+        } catch (error) {
+          throw new Error(`${name} metadata failed: ${error?.message || error}`);
+        }
+      })());
+    }
+    return packuments.get(name);
+  };
+  const pick = async (name, spec) => {
+    if (/^[a-z]+:|[/\\]/.test(spec)) throw new Error(`${name}@${spec} is not an npm version`);
+    semver ??= (await import(SEMVER)).default;
+    return pickVersion(await packumentOf(name), spec, semver);
+  };
   const install = (name, spec) => {
     if (!packages.has(name)) {
       if (packages.size > MAX_NODE_PACKAGES) throw new Error(`${pkg} needs more than ${MAX_NODE_PACKAGES} unpacked packages`);
       packages.set(name, (async () => {
-        if (!PACKAGE_NAME.test(name)) throw new Error(`${name} is not a valid npm package name`);
-        if (/^[a-z]+:|[/\\]/.test(spec)) throw new Error(`${name}@${spec} is not an npm version`);
-        semver ??= (await import(SEMVER)).default;
-        const url = `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
-        let packument;
-        try {
-          const response = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" } });
-          if (!response.ok) throw new Error(`status ${response.status}`);
-          packument = JSON.parse(new TextDecoder().decode(await readBounded(response.body, MAX_METADATA_BYTES, `the ${name} metadata`)));
-        } catch (error) {
-          throw new Error(`${name}@${spec} metadata failed: ${error?.message || error}`);
-        }
-        const picked = pickVersion(packument, spec, semver);
+        const picked = await pick(name, spec);
         if (!picked.dist || typeof picked.dist.tarball !== "string" || !picked.dist.tarball.startsWith("https://")) {
           throw new Error(`${name}@${picked.version} returned an invalid tarball URL`);
         }
@@ -504,10 +638,24 @@ export default { createRequire };`),
         }
         const entry = describe(name, dir, own);
         installed.push(entry);
+        installedNames.set(name, entry);
         return entry;
       })());
     }
     return packages.get(name);
+  };
+  // A package that uses the MCP SDK v2 needs its Node build as well, so a
+  // dependency of such a package is unpacked too when it uses the SDK v2 itself.
+  const usesNodeSdk = (manifest) =>
+    Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies }).some(isNodeResolved);
+  const checked = new Map();
+  const needsDisk = async (owner, name) => {
+    if (isNodeResolved(name) || installedNames.has(name)) return true;
+    if (!usesNodeSdk(owner.manifest)) return false;
+    if (!checked.has(name)) {
+      checked.set(name, pick(name, rangeFor(owner, name)).then(usesNodeSdk, () => false));
+    }
+    return checked.get(name);
   };
   const dependencyUrl = (owner, specifier) => {
     const { name } = splitSpecifier(specifier);
@@ -515,17 +663,29 @@ export default { createRequire };`),
     const range = spec ? `@${encodeURIComponent(spec)}` : "";
     return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022`;
   };
-  const resolveFile = (from, specifier) => {
+  const isFile = (file) => {
+    try { return fs.statSync(file).isFile(); } catch { return false; }
+  };
+  // A relative import, or a require() with Node's CommonJS extensions and folder "main".
+  const resolveFile = (from, specifier, commonJs = false) => {
     const base = path.resolve(path.dirname(from), specifier);
-    for (const candidate of [base, `${base}.js`, `${base}.mjs`, `${base}/index.js`]) {
-      try { if (fs.statSync(candidate).isFile()) return candidate; } catch {}
+    const extensions = commonJs ? ["", ".js", ".cjs", ".json", ".mjs"] : ["", ".js", ".mjs", ".cjs", ".json"];
+    for (const extension of extensions) if (isFile(base + extension)) return base + extension;
+    if (commonJs) {
+      try {
+        const main = JSON.parse(fs.readFileSync(`${base}/package.json`, "utf8")).main;
+        if (typeof main === "string") {
+          const target = path.resolve(base, main);
+          for (const candidate of [target, `${target}.js`, `${target}.cjs`, `${target}.json`, `${target}/index.js`]) if (isFile(candidate)) return candidate;
+        }
+      } catch {}
     }
-    throw new Error(`cannot resolve ${specifier} from ${from}`);
+    for (const index of ["index.js", "index.cjs", "index.mjs", "index.json"]) if (isFile(`${base}/${index}`)) return `${base}/${index}`;
+    throw Object.assign(new Error(`Cannot find module '${specifier}' from ${from}`), { code: "MODULE_NOT_FOUND" });
   };
   const packageFile = (entry, relative) => {
     const file = path.resolve(entry.dir, relative);
     if (!file.startsWith(`${entry.dir}/`)) throw new Error(`${entry.name} has an unsafe export path`);
-    if (file.endsWith(".cjs")) throw new Error(`${entry.name} resolves to CommonJS (${relative}), which the browser host cannot run`);
     return file;
   };
 
@@ -541,7 +701,7 @@ export default { createRequire };`),
     if (specifier.startsWith(".") || specifier.startsWith("/")) return { file: resolveFile(from, specifier) };
     if (BUILTINS.has(bare)) return { url: builtinUrl(bare, statement) };
     const { name, subpath } = splitSpecifier(specifier);
-    if (!isNodeResolved(name)) return { url: dependencyUrl(owner, specifier) };
+    if (!(await needsDisk(owner, name))) return { url: dependencyUrl(owner, specifier) };
     const dependency = await install(name, rangeFor(owner, name));
     return { file: packageFile(dependency, resolveExports(dependency.manifest, subpath, NODE_CONDITIONS)) };
   };
@@ -576,7 +736,10 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
     if (!loaded.has(file)) {
       const next = [...chain, file];
       loaded.set(file, (async () => {
+        if (file.endsWith(".json")) return blobUrl(`export default ${JSON.stringify(JSON.parse(fs.readFileSync(file, "utf8")))};`);
+        if (isCommonJs(file)) return commonJsModule(file, next);
         const code = readModule(file);
+        if (/\bcreateRequire\b/.test(code)) await prepare(file, code, next, true);
         const [imports] = lexer.parse(code);
         let out = "";
         let cursor = 0;
@@ -588,7 +751,14 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
             continue;
           }
           const specifier = entry.n;
-          if (specifier === undefined) continue;
+          if (specifier === undefined) {
+            // import(expression): resolved like Node when it runs.
+            if (entry.d > -1) {
+              out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, `;
+              cursor = entry.d + 1;
+            }
+            continue;
+          }
           if (entry.d > -1 && entry.se > entry.ss && onDisk(specifier)) {
             out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, ${JSON.stringify(specifier)})`;
             cursor = entry.se;
@@ -598,6 +768,11 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
           const target = where.url ?? (next.includes(where.file) ? standIn(where.file) : await load(where.file, next));
           out += code.slice(cursor, entry.s) + (entry.d > -1 ? JSON.stringify(target) : target);
           cursor = entry.e;
+          // A blob is JavaScript, so `with { type: "json" }` would refuse it.
+          if (entry.d === -1 && entry.a > -1 && where.file?.endsWith(".json")) {
+            out += code[entry.e];
+            cursor = code.indexOf("}", entry.a) + 1;
+          }
         }
         out += code.slice(cursor);
         if (standIns.has(file)) {
@@ -613,8 +788,199 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
     return import(where.url ?? (await load(where.file)));
   };
 
-  await import(await load(entryPath));
-  self.postMessage({ type: "started" });
+  // CommonJS. require() is synchronous, so before a file runs, everything it
+  // names in a require("...") call (and, for an ES module that makes a
+  // require with createRequire, every Node module it names) is loaded. A
+  // require of something that failed to load throws that error.
+  const loadedBuiltins = new Map();
+  const namespaces = new Map();
+  const failures = new Map();
+  const preparing = new Set();
+  const cache = Object.create(null);
+  let mainModule;
+  const isCommonJs = (file) => {
+    if (file.endsWith(".cjs")) return true;
+    if (file.endsWith(".mjs") || file.endsWith(".json")) return false;
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      if (isFile(`${dir}/package.json`)) {
+        let type;
+        try { type = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).type; } catch {}
+        if (type === "module") return false;
+        if (type === "commonjs") return true;
+        break;
+      }
+      if (dir === "/") break;
+    }
+    try { return !lexer.parse(readModule(file))[3]; } catch { return true; }
+  };
+  const builtinOf = (id) => {
+    const bare = id.replace(/^node:/, "");
+    return BUILTINS.has(bare) ? bare : id.startsWith("node:") ? bare : null;
+  };
+  const resolveRequire = (from, id) => {
+    const builtin = builtinOf(id);
+    if (builtin) return { builtin };
+    const owner = ownerOf(from);
+    if (id.startsWith("#")) {
+      let mapped;
+      try { mapped = resolveImports(owner.manifest, id, REQUIRE_CONDITIONS); } catch { mapped = resolveImports(owner.manifest, id, NODE_CONDITIONS); }
+      if (!mapped.startsWith("./")) return resolveRequire(from, mapped);
+      return { file: packageFile(owner, mapped) };
+    }
+    if (id.startsWith(".") || id.startsWith("/")) return { file: resolveFile(from, id, true) };
+    const { name, subpath } = splitSpecifier(id);
+    const entry = installedNames.get(name);
+    if (entry) {
+      let relative;
+      try { relative = resolveExports(entry.manifest, subpath, REQUIRE_CONDITIONS); } catch { relative = resolveExports(entry.manifest, subpath, NODE_CONDITIONS); }
+      const file = packageFile(entry, relative);
+      return { file: isFile(file) ? file : resolveFile(`${entry.dir}/package.json`, `./${relative.replace(/^\.\//, "")}`, true) };
+    }
+    if (isNodeResolved(name)) throw new Error(`require("${id}") ran before ${name} was unpacked`);
+    return { url: dependencyUrl(owner, id) };
+  };
+  const loadBuiltin = (name) => {
+    if (!loadedBuiltins.has(name)) {
+      loadedBuiltins.set(name, import(builtinUrl(name)).then(interop, () => {
+        const fail = function () { throw new Error(`node:${name} is not available in a browser`); };
+        const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
+        return stub;
+      }).then((value) => {
+        loadedBuiltins.set(name, { value });
+        return value;
+      }));
+    }
+    return loadedBuiltins.get(name);
+  };
+  const prepareOne = async (from, id, chain) => {
+    try {
+      const builtin = builtinOf(id);
+      if (builtin) return void (await loadBuiltin(builtin));
+      if (!/^[./#]/.test(id)) {
+        const { name } = splitSpecifier(id);
+        if (await needsDisk(ownerOf(from), name)) await install(name, rangeFor(ownerOf(from), name));
+      }
+      const target = resolveRequire(from, id);
+      if (target.builtin) return void (await loadBuiltin(target.builtin));
+      if (target.url) {
+        if (!namespaces.has(target.url)) namespaces.set(target.url, import(target.url).then((ns) => namespaces.set(target.url, { ns })));
+        return void (await namespaces.get(target.url));
+      }
+      if (target.file.endsWith(".json")) return;
+      if (isCommonJs(target.file)) return void (await prepareCommonJs(target.file, chain));
+      if (chain.includes(target.file)) throw new Error(`${id} is an ES module in an import cycle with ${from}`);
+      if (!namespaces.has(target.file)) {
+        namespaces.set(target.file, load(target.file, chain).then((url) => import(url)).then((ns) => namespaces.set(target.file, { ns })));
+      }
+      await namespaces.get(target.file);
+    } catch (error) {
+      failures.set(`${from}\0${id}`, error);
+    }
+  };
+  const BUILTIN_NAME = /["'](node:)?([a-z_0-9]+(?:\/[a-z_0-9]+)?)["']/g;
+  const REQUIRE_CALL = /(?:\b|_)require\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
+  const prepare = async (from, code, chain, builtinNames = false) => {
+    const ids = new Set([...code.matchAll(REQUIRE_CALL)].map((match) => match[2]));
+    if (builtinNames) {
+      for (const match of code.matchAll(BUILTIN_NAME)) if (BUILTINS.has(match[2])) ids.add(match[2]);
+    }
+    await Promise.all([...ids].map((id) => prepareOne(from, id, chain)));
+  };
+  const prepareCommonJs = async (file, chain) => {
+    if (preparing.has(file)) return;
+    preparing.add(file);
+    await prepare(file, readModule(file), [...chain, file]);
+  };
+  const createRequire = (from) => {
+    const require = (id) => {
+      if (typeof id !== "string") throw new TypeError("The \"id\" argument must be of type string");
+      const failed = failures.get(`${from}\0${id}`);
+      if (failed) throw failed;
+      const target = resolveRequire(from, id);
+      // Node has no node:sqlite before 22.5, so code requires it in a try and falls back.
+      if (target.builtin === "sqlite") throw Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+      if (target.builtin) {
+        const loaded = loadedBuiltins.get(target.builtin);
+        if (!loaded || !("value" in loaded)) throw Object.assign(new Error(`require("${id}") needs node:${target.builtin}, which was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
+        return loaded.value;
+      }
+      const key = target.url ?? target.file;
+      if (target.file?.endsWith(".json")) {
+        cache[key] ??= { id: key, filename: key, loaded: true, exports: JSON.parse(fs.readFileSync(key, "utf8")) };
+        return cache[key].exports;
+      }
+      if (target.file && isCommonJs(target.file)) return runCommonJs(target.file, from);
+      const loaded = namespaces.get(key);
+      if (!loaded || !("ns" in loaded)) throw Object.assign(new Error(`require("${id}") was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
+      return target.url ? interop(loaded.ns) : loaded.ns;
+    };
+    require.resolve = (id) => {
+      const target = resolveRequire(from, String(id));
+      return target.builtin ?? target.file ?? id;
+    };
+    require.resolve.paths = () => [];
+    require.cache = cache;
+    require.extensions = Object.create(null);
+    Object.defineProperty(require, "main", { get: () => mainModule, enumerable: true });
+    return require;
+  };
+  self.createRequire = (from) => {
+    const file = String(from?.href ?? from).replace(/^file:\/\//, "");
+    return createRequire(file.endsWith("/") ? `${file}index.js` : file);
+  };
+  // CommonJS code runs from a Function, where import() would resolve against
+  // the worker; each one resolves from the file instead.
+  const dynamicImports = (file, code) => {
+    let imports;
+    try { [imports] = lexer.parse(code); } catch { return code; }
+    let out = "";
+    let cursor = 0;
+    for (const entry of imports) {
+      if (entry.d < 0) continue;
+      out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, `;
+      cursor = entry.d + 1;
+    }
+    return out + code.slice(cursor);
+  };
+  const runCommonJs = (file, parent, main = false) => {
+    if (cache[file]) return cache[file].exports;
+    const module = { id: file, filename: file, path: path.dirname(file), exports: {}, loaded: false, children: [], paths: [], parent: cache[parent] };
+    module.require = createRequire(file);
+    cache[file] = module;
+    if (main) mainModule = module;
+    try {
+      const run = new Function("exports", "require", "module", "__filename", "__dirname", `${dynamicImports(file, readModule(file))}\n//# sourceURL=file://${file}`);
+      run.call(module.exports, module.exports, module.require, module, file, path.dirname(file));
+    } catch (error) {
+      delete cache[file];
+      throw error;
+    }
+    module.loaded = true;
+    return module.exports;
+  };
+  // An ES module importing a CommonJS file gets module.exports as its default
+  // export and the exports' own keys as named exports.
+  self.commonJsExports = new Map();
+  const commonJsModule = async (file, chain) => {
+    await prepareCommonJs(file, chain);
+    const value = runCommonJs(file);
+    self.commonJsExports.set(file, value);
+    const names = value !== null && (typeof value === "object" || typeof value === "function")
+      ? Object.keys(value).filter((name) => IDENTIFIER.test(name) && name !== "default")
+      : [];
+    const key = JSON.stringify(file);
+    return blobUrl(`const m = self.commonJsExports.get(${key});
+export default m;
+${names.map((name) => `export const ${name} = m.${name};`).join("\n")}`);
+  };
+
+  if (isCommonJs(entryPath)) {
+    await prepareCommonJs(entryPath, []);
+    runCommonJs(entryPath, undefined, true);
+  } else {
+    await import(await load(entryPath));
+  }
+  markStarted();
 }
 
 self.onmessage = ({ data }) => {

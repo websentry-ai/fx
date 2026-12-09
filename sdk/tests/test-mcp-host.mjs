@@ -135,6 +135,7 @@ assert.equal(pickVersion(packument, "", semver).version, "2.5.0");
 assert.throws(() => pickVersion(packument, "^9", semver), /no version matching/);
 assert.equal(JSON.stringify(importedNames('import { isIP, BlockList as B } from "node:net"')), JSON.stringify(["isIP", "BlockList"]));
 assert.equal(JSON.stringify(importedNames('import net from "node:net"')), "[]");
+assert.equal(JSON.stringify(importedNames('import{Http2ServerRequest as Ti,constants as QD}from"node:http2"')), JSON.stringify(["Http2ServerRequest", "constants"]), "minified imports have names too");
 
 // node:net's address helpers and BlockList behave like Node's.
 const { mkdtemp, writeFile } = await import("node:fs/promises");
@@ -159,6 +160,30 @@ const lists = [net, shimNet].map(({ BlockList }) => {
 for (const [address, family] of [["10.1.2.3", "ipv4"], ["11.0.0.1", "ipv4"], ["192.168.1.15", "ipv4"], ["192.168.1.21", "ipv4"], ["fd00::1", "ipv6"], ["fe80::1", "ipv6"], ["::ffff:10.0.0.1", "ipv6"], ["2001:db8::1", "ipv6"]]) {
   assert.equal(lists[1].check(address, family), lists[0].check(address, family), `BlockList.check(${address})`);
 }
+
+// require() of an ES module: CommonJS gets module.exports back when the
+// default export holds every named export, and the namespace otherwise.
+const interop = vm.runInContext("interop", context);
+const exportsObject = { a: 1, b: 2 };
+assert.equal(interop({ default: exportsObject, a: 1, b: 2 }), exportsObject);
+const onlyDefault = () => "fn";
+assert.equal(interop({ default: onlyDefault }), onlyDefault);
+const mixed = { default: () => "x", named: 3 };
+assert.equal(interop(mixed), mixed);
+const noDefault = { named: 3 };
+assert.equal(interop(noDefault), noDefault);
+
+const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);
+const seen = [];
+diagnostics.subscribe("fx:test", (message, name) => seen.push([message, name]));
+assert.equal(diagnostics.hasSubscribers("fx:test"), true);
+diagnostics.channel("fx:test").publish("hello");
+assert.equal(JSON.stringify(seen), JSON.stringify([["hello", "fx:test"]]));
+const traced = diagnostics.tracingChannel("fx:trace");
+assert.equal(traced.hasSubscribers, false);
+assert.equal(traced.traceSync((x) => x * 2, {}, undefined, 21), 42);
+assert.equal(await traced.tracePromise(async () => "done", {}), "done");
+assert.ok(vm.runInContext("BUILTINS", context).has("diagnostics_channel"), "newer builtins resolve as Node modules");
 
 const relaySource = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)?.[1];
 assert.ok(relaySource, "MCP relay source is present");
