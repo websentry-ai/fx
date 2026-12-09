@@ -203,6 +203,59 @@ function importedNames(statement) {
     .filter((imported) => /^[A-Za-z_$][\w$]*$/.test(imported) && imported !== "default");
 }
 
+// The ws package in a browser: its client is the browser's WebSocket with
+// ws's listener API on top; a WebSocket server cannot run, so it throws.
+const WS_SHIM = `const Native = globalThis.WebSocket;
+const toNode = (data) => (typeof data === "string" ? data : globalThis.Buffer.from(data));
+class WebSocket extends Native {
+  constructor(url, protocols, options) {
+    if (protocols && typeof protocols === "object" && !Array.isArray(protocols)) protocols = undefined;
+    super(String(url), protocols);
+    this.binaryType = "arraybuffer";
+    this._wrapped = new Map();
+  }
+  on(event, listener) {
+    const wrapped = event === "message" ? (e) => listener.call(this, toNode(e.data), typeof e.data !== "string")
+      : event === "close" ? (e) => listener.call(this, e.code, globalThis.Buffer.from(e.reason || ""))
+      : event === "error" ? (e) => listener.call(this, e.error || new Error("WebSocket error"))
+      : () => listener.call(this);
+    this._wrapped.set(listener, { event, wrapped });
+    this.addEventListener(event, wrapped);
+    return this;
+  }
+  addListener(event, listener) { return this.on(event, listener); }
+  once(event, listener) {
+    const once = (...args) => { this.off(event, once); listener.apply(this, args); };
+    this._wrapped.set(listener, { event, wrapped: null });
+    return this.on(event, once);
+  }
+  off(event, listener) {
+    const entry = this._wrapped.get(listener);
+    if (entry && entry.wrapped) this.removeEventListener(event, entry.wrapped);
+    this._wrapped.delete(listener);
+    return this;
+  }
+  removeListener(event, listener) { return this.off(event, listener); }
+  removeAllListeners() { for (const [listener, { event }] of this._wrapped) this.off(event, listener); return this; }
+  send(data, options, callback) {
+    if (typeof options === "function") callback = options;
+    try { super.send(data); if (callback) queueMicrotask(() => callback()); } catch (error) { if (callback) queueMicrotask(() => callback(error)); else throw error; }
+  }
+  ping() {}
+  pong() {}
+  terminate() { this.close(); }
+}
+const unavailable = (what) => class { constructor() { throw new Error(\`ws \${what} is not available in a browser\`); } };
+export const WebSocketServer = unavailable("WebSocketServer");
+export const Server = WebSocketServer;
+export const Receiver = unavailable("Receiver");
+export const Sender = unavailable("Sender");
+export const createWebSocketStream = () => { throw new Error("ws createWebSocketStream is not available in a browser"); };
+Object.assign(WebSocket, { WebSocket, WebSocketServer, Server, Receiver, Sender, createWebSocketStream });
+export { WebSocket };
+export default WebSocket;
+`;
+
 // node:net in a browser: the address helpers and BlockList work (servers use
 // them to refuse private addresses); sockets and servers throw when used.
 const NET_SHIM = `const v4 = (s) => {
@@ -512,6 +565,30 @@ async function start({ pkg, version, env, args }) {
 
   const { fs } = memfs.default.memfs({ "/tmp/.keep": "" }, "/");
   self.memoryDisk = fs;
+  // Writes to file descriptors 1 and 2 go to stdout and stderr, as in Node.
+  const stdio = (fd) => (fd === 1 ? proc.stdout : fd === 2 ? proc.stderr : undefined);
+  const chunkOf = (data, offset, length) => {
+    if (typeof data === "string") return data;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength);
+    const start = typeof offset === "number" ? offset : 0;
+    return bytes.subarray(start, typeof length === "number" ? start + length : undefined);
+  };
+  const sizeOf = (chunk) => (typeof chunk === "string" ? new TextEncoder().encode(chunk).length : chunk.length);
+  for (const [name, original] of [["writeSync", fs.writeSync], ["write", fs.write], ["fsyncSync", fs.fsyncSync], ["fsync", fs.fsync]]) {
+    fs[name] = function (fd, ...rest) {
+      const stream = stdio(fd);
+      if (!stream) return original.call(this, fd, ...rest);
+      const callback = typeof rest[rest.length - 1] === "function" ? rest.pop() : undefined;
+      if (name.startsWith("fsync")) {
+        if (callback) queueMicrotask(() => callback(null));
+        return undefined;
+      }
+      const chunk = chunkOf(rest[0], rest[1], rest[2]);
+      stream.write(chunk);
+      if (callback) queueMicrotask(() => callback(null, sizeOf(chunk), rest[0]));
+      return sizeOf(chunk);
+    };
+  }
   const root = `/node_modules/${pkg}`;
   const metadataUrl = `https://registry.npmjs.org/${encodeURIComponent(pkg)}/${encodeURIComponent(version)}`;
   let meta;
@@ -572,6 +649,8 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
     diagnostics_channel: blobUrl(DIAGNOSTICS_CHANNEL_SHIM),
   };
   shims.net = blobUrl(NET_SHIM);
+  // Packages the browser provides itself, used instead of their npm copies.
+  const packageShims = { ws: blobUrl(WS_SHIM) };
   const stubs = new Map();
   const builtinUrl = (name, statement = "") => {
     if (shims[name]) return shims[name];
@@ -669,11 +748,15 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
     }
     return checked.get(name);
   };
+  const declared = (owner, name) => packageShims[name] !== undefined ||
+    [owner.manifest, rootPackage.manifest].some((m) => ["dependencies", "optionalDependencies", "peerDependencies"].some((field) => m?.[field] && Object.hasOwn(m[field], name)));
   const dependencyUrl = (owner, specifier) => {
     const { name } = splitSpecifier(specifier);
     const spec = owner.dependencies[name] ?? owner.peers[name] ?? rootPackage.dependencies[name];
     const range = spec ? `@${encodeURIComponent(spec)}` : "";
-    return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022`;
+    // The server runs in a Web Worker, which has no DOM: a package's "worker"
+    // export comes before its "browser" one, which may use document.
+    return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022&conditions=worker`;
   };
   const isFile = (file) => {
     try { return fs.statSync(file).isFile(); } catch { return false; }
@@ -703,6 +786,8 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
 
   // Where a specifier points from a file: a file on the disk, or a URL.
   const locate = async (from, specifier, statement = "") => {
+    // import(pathToFileURL(file).href) names a file on the disk.
+    if (specifier.startsWith("file://")) specifier = decodeURIComponent(new URL(specifier).pathname);
     const owner = ownerOf(from);
     if (specifier.startsWith("#")) {
       const mapped = resolveImports(owner.manifest, specifier, NODE_CONDITIONS);
@@ -713,6 +798,7 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
     if (specifier.startsWith(".") || specifier.startsWith("/")) return { file: resolveFile(from, specifier) };
     if (BUILTINS.has(bare)) return { url: builtinUrl(bare, statement) };
     const { name, subpath } = splitSpecifier(specifier);
+    if (packageShims[name] && subpath === ".") return { url: packageShims[name] };
     if (!(await needsDisk(owner, name))) return { url: dependencyUrl(owner, specifier) };
     const dependency = await install(name, rangeFor(owner, name));
     return { file: packageFile(dependency, resolveExports(dependency.manifest, subpath, NODE_CONDITIONS)) };
@@ -861,6 +947,7 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
     }
     if (id.startsWith(".") || id.startsWith("/")) return { file: resolveFile(from, id, true) };
     const { name, subpath } = splitSpecifier(id);
+    if (packageShims[name] && subpath === ".") return { url: packageShims[name] };
     const entry = installedNames.get(name);
     if (entry) {
       let relative;
@@ -946,8 +1033,13 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
       if (!loaded || !("ns" in loaded)) throw Object.assign(new Error(`require("${id}") was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
       return target.url ? interop(loaded.ns) : loaded.ns;
     };
+    // As in Node, resolving a package that nothing declares throws, so code
+    // that probes for an optional package takes its fallback.
     require.resolve = (id) => {
       const target = resolveRequire(from, String(id));
+      if (target.url && !declared(ownerOf(from), splitSpecifier(String(id)).name)) {
+        throw Object.assign(new Error(`Cannot find module '${id}'`), { code: "MODULE_NOT_FOUND" });
+      }
       return target.builtin ?? target.file ?? id;
     };
     require.resolve.paths = () => [];
