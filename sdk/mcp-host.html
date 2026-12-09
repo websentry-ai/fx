@@ -13,6 +13,10 @@
   visitor's browser. A meta CSP cannot carry that directive.
   It may also eval: the servers' own libraries do (es-module-lexer, ajv), and
   the code here is already the package's own.
+  worker-src allows data: because each server's worker starts from a data:
+  URL: Chrome leaves crypto.subtle and crypto.randomUUID out of a worker
+  started from this opaque origin's blob: URLs, and servers such as context7
+  and figma need them. blob: stays for the module files the worker imports.
 -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://esm.sh; connect-src https:; worker-src data: blob:">
 </head>
