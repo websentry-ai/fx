@@ -718,14 +718,34 @@ ${processNames.map((name) => `export const ${name} = typeof p.${name} === "funct
   };
   const standIns = new Map();
   self.fillStandIn = new Map();
+  // Export names of a file on the disk, with the names `export * from` brings in.
+  const exportNames = async (file, seen = new Set()) => {
+    if (seen.has(file)) return [];
+    seen.add(file);
+    const code = readModule(file);
+    const [imports, exports] = lexer.parse(code);
+    const names = exports.map((entry) => entry.n);
+    for (const entry of imports) {
+      if (entry.d !== -1 || entry.n === undefined || !/^export\s*\*\s*from/.test(code.slice(entry.ss, entry.se))) continue;
+      try {
+        const where = await locate(file, entry.n, code.slice(entry.ss, entry.se));
+        if (where.file && !isCommonJs(where.file)) names.push(...(await exportNames(where.file, seen)).filter((name) => name !== "default"));
+      } catch (error) {
+        console.warn(`fx-mcp-host: could not list the exports of ${entry.n} for ${file}: ${error?.message ?? error}`);
+      }
+    }
+    return names;
+  };
   const standIn = (file) => {
     if (!standIns.has(file)) {
-      const names = [...new Set(lexer.parse(readModule(file))[1].map((entry) => entry.n))]
-        .filter((name) => name === "default" || /^[A-Za-z_$][\w$]*$/.test(name));
-      const key = JSON.stringify(file);
-      standIns.set(file, blobUrl(`let ${["_", ...names.map((_, i) => `_${i}`)].join(", ")};
+      standIns.set(file, exportNames(file).then((all) => {
+        const names = [...new Set(all)]
+          .filter((name) => name === "default" || /^[A-Za-z_$][\w$]*$/.test(name));
+        const key = JSON.stringify(file);
+        return blobUrl(`let ${["_", ...names.map((_, i) => `_${i}`)].join(", ")};
 export { ${names.map((name, i) => `_${i} as ${name}`).join(", ")} };
-self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JSON.stringify(name)}];`).join(" ")} });`));
+self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JSON.stringify(name)}];`).join(" ")} });`);
+      }));
     }
     return standIns.get(file);
   };
@@ -765,7 +785,7 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `_${i} = ns[${JS
             continue;
           }
           const where = await locate(file, specifier, entry.d === -1 ? code.slice(entry.ss, entry.se) : "");
-          const target = where.url ?? (next.includes(where.file) ? standIn(where.file) : await load(where.file, next));
+          const target = where.url ?? (next.includes(where.file) ? await standIn(where.file) : await load(where.file, next));
           out += code.slice(cursor, entry.s) + (entry.d > -1 ? JSON.stringify(target) : target);
           cursor = entry.e;
           // A blob is JavaScript, so `with { type: "json" }` would refuse it.
