@@ -14,7 +14,7 @@
   It may also eval: the servers' own libraries do (es-module-lexer, ajv), and
   the code here is already the package's own.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://esm.sh; connect-src https:; worker-src blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://esm.sh; connect-src https:; worker-src data: blob:">
 </head>
 <body>
 <script type="text/plain" id="server-worker">
@@ -1794,7 +1794,9 @@ if (window.parent === window || window.origin !== "null") {
 }
 
 // Relays each server between the page (over its MessagePort) and its worker.
-const workerSource = URL.createObjectURL(new Blob([document.getElementById("server-worker").textContent], { type: "text/javascript" }));
+// A data: URL, not a blob: one: Chrome treats a worker started from this opaque
+// origin's blob: URL as insecure and leaves out crypto.subtle and crypto.randomUUID.
+const workerSource = `data:text/javascript;charset=utf-8,${encodeURIComponent(document.getElementById("server-worker").textContent)}`;
 const maxWorkers = 16;
 const workers = new Set();
 
@@ -1806,8 +1808,8 @@ window.addEventListener("message", (event) => {
     port.close();
     return;
   }
-  // A classic worker: Chrome will not start a module worker from an opaque origin's
-  // blob URL. The worker loads its modules with import(), which classic workers have.
+  // A classic worker: Chrome will not start a module worker from an opaque origin.
+  // The worker loads its modules with import(), which classic workers have.
   const worker = new Worker(workerSource);
   workers.add(worker);
   const stop = () => {
