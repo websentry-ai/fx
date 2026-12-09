@@ -443,8 +443,9 @@ const App = struct {
         return builtin_context.prompt_policy;
     }
 
-    pub fn slashRegistry(_: *const Self) command_specs.SlashRegistry {
-        return builtin_commands.slash_registry;
+    pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
+        const count = self.host_slash_count orelse return builtin_commands.slash_registry;
+        return .{ .commands = self.host_slash_specs[0..count] };
     }
 
     pub fn mcpCommandProvider(_: *const Self) mcp_command_provider.Provider {
@@ -551,6 +552,9 @@ const App = struct {
     workspace_identity: statusline_identity.Runtime = .{},
     workspace_host: WorkspaceHostRuntime = .{},
     host_tools: js_host_term_tools.TermHostTools = .{},
+    // Slash commands the host keeps via FX_SLASH_COMMANDS; null count means all built-ins.
+    host_slash_specs: [builtin_commands.slash_specs.len]command_specs.SlashSpec = undefined,
+    host_slash_count: ?usize = null,
     workspace: app_workspace_runtime.State = .{},
     permission_engine: PermissionEngine = .{},
     permission_state: app_permission_runtime.State = .{},
@@ -676,6 +680,10 @@ const App = struct {
             }
         }
         app.shell.max_transcript_bytes = max_transcript_bytes;
+        app.host_slash_count = builtin_commands.hostSlashCommandCount(
+            io_mod.getenv(builtin_commands.slash_commands_env),
+            &app.host_slash_specs,
+        );
         if (launch.requested_resume) |target| {
             app.requested_resume = target;
             launch.requested_resume = null;
@@ -4214,6 +4222,40 @@ test "/version command writes version to transcript" {
     try std.testing.expectEqualStrings("version", notice.topic);
     try std.testing.expectEqual(types.NoticeTone.neutral, notice.tone);
     try std.testing.expect(std.mem.find(u8, notice.body, version) != null);
+}
+
+test "host slash command list hides commands from the app registry and from execution" {
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+
+    var app = App{
+        .alloc = std.testing.allocator,
+        .shell = .{
+            .stdout_file = sink,
+            .layout = .{
+                .rows = 24,
+                .cols = 80,
+                .content_bottom = 21,
+                .divider_top_row = 22,
+                .input_row = 23,
+                .divider_bottom_row = 24,
+                .hint_row = 22,
+            },
+        },
+    };
+    defer app.shell.deinit(std.testing.allocator);
+    try std.testing.expectEqual(builtin_commands.slash_specs.len, app.slashRegistry().commands.len);
+
+    app.host_slash_count = builtin_commands.hostSlashCommandCount("help,clear", &app.host_slash_specs);
+    try std.testing.expectEqual(@as(usize, 2), app.slashRegistry().commands.len);
+    try std.testing.expectEqual(@as(usize, 0), command_specs.slashCompletionCount(app.slashRegistry(), "/ve"));
+
+    try app.handleCommand("/version");
+
+    try std.testing.expectEqual(@as(usize, 1), app.shell.entries.items.len);
+    const notice = app.shell.entries.items[0].semantic_notice;
+    try std.testing.expectEqualStrings("command", notice.topic);
+    try std.testing.expect(std.mem.find(u8, notice.body, version) == null);
 }
 
 test "normalize assistant text removes markdown emphasis and leading blank lines" {

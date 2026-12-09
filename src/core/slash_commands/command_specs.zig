@@ -188,6 +188,31 @@ pub fn childChatSlashRegistry(
     return .{ .commands = storage[0..count] };
 }
 
+/// Keeps the commands that a comma-separated list such as "help,/clear" names by command or alias.
+pub fn keptSlashRegistry(registry: SlashRegistry, keep: []const u8, storage: []SlashSpec) SlashRegistry {
+    var count: usize = 0;
+    for (registry.commands) |spec| {
+        if (!slashListNames(keep, spec)) continue;
+        std.debug.assert(count < storage.len);
+        storage[count] = spec;
+        count += 1;
+    }
+    return .{ .commands = storage[0..count] };
+}
+
+fn slashListNames(list: []const u8, spec: SlashSpec) bool {
+    var names = std.mem.tokenizeAny(u8, list, ", \t\r\n");
+    while (names.next()) |raw| {
+        const name = if (raw[0] == '/') raw[1..] else raw;
+        if (name.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(name, spec.command[1..])) return true;
+        for (spec.aliases) |alias| {
+            if (std.ascii.eqlIgnoreCase(name, alias[1..])) return true;
+        }
+    }
+    return false;
+}
+
 pub const HelpMenu = struct {
     active: bool = false,
     category: ?SlashPresentationCategory = null,
@@ -1846,6 +1871,34 @@ test "child chat slash registry exposes only locally handled commands" {
     try std.testing.expect(child.matchExact("/models") == null);
     try std.testing.expect(matchesSlashExact(child, "/skills", .skills));
     try std.testing.expect(child.matchExact("/help") == null);
+}
+
+test "kept slash registry limits help, completion and lookup to the kept commands" {
+    var storage: [testSlashRegistry().commands.len]SlashSpec = undefined;
+    const kept = keptSlashRegistry(testSlashRegistry(), " /help, clear,EXIT,nope ", &storage);
+
+    try std.testing.expectEqual(@as(usize, 3), kept.commands.len);
+    try std.testing.expect(matchesSlashExact(kept, "/help", .help));
+    try std.testing.expect(matchesSlashExact(kept, "/clear", .clear_screen));
+    try std.testing.expect(matchesSlashExact(kept, "/quit", .quit));
+    try std.testing.expect(kept.lookup("/login") == null);
+    try std.testing.expect(kept.lookup("/credits") == null);
+
+    const help = try renderSlashHelp(std.testing.allocator, kept);
+    defer std.testing.allocator.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "/help") != null);
+    try std.testing.expect(std.mem.find(u8, help, "/login") == null);
+    try std.testing.expectEqual(@as(usize, 3), helpCatalogCountForCategory(kept, null, ""));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(kept, "/lo"));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(kept, "/cr"));
+    try std.testing.expectEqualStrings("/clear", nthSlashCompletion(kept, "/cl", 0).?);
+}
+
+test "default slash registry still offers every command in help and completion" {
+    const registry = testSlashRegistry();
+    try std.testing.expect(registry.lookup("/login") != null);
+    try std.testing.expect(slashCompletionCount(registry, "/lo") > 0);
+    try std.testing.expect(helpCatalogCountForCategory(registry, null, "") >= registry.commands.len);
 }
 
 test "interactive model command has no plural spelling" {

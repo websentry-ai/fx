@@ -480,6 +480,16 @@ pub const slash_specs = [_]SlashSpec{
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
 
+/// Host setting: comma-separated slash commands to keep; unset or blank keeps all of them.
+pub const slash_commands_env = "FX_SLASH_COMMANDS";
+
+/// Fills `storage` with the commands `keep` names and returns their count, or null to keep the full registry.
+pub fn hostSlashCommandCount(keep: ?[]const u8, storage: *[slash_specs.len]SlashSpec) ?usize {
+    const list = keep orelse return null;
+    if (std.mem.trim(u8, list, ", \t\r\n").len == 0) return null;
+    return command_specs.keptSlashRegistry(slash_registry, list, storage).commands.len;
+}
+
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
 }
@@ -592,6 +602,15 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
+}
+
+test "host slash command list keeps the full registry when unset or blank" {
+    var storage: [slash_specs.len]SlashSpec = undefined;
+    try std.testing.expect(hostSlashCommandCount(null, &storage) == null);
+    try std.testing.expect(hostSlashCommandCount(" , ", &storage) == null);
+    try std.testing.expectEqual(@as(?usize, 2), hostSlashCommandCount("help,/model", &storage));
+    try std.testing.expectEqual(SlashKind.help, storage[0].kind);
+    try std.testing.expectEqual(SlashKind.model, storage[1].kind);
 }
 
 test "retired appearance slash commands are not registered" {
