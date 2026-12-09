@@ -680,10 +680,8 @@ const App = struct {
             }
         }
         app.shell.max_transcript_bytes = max_transcript_bytes;
-        app.host_slash_count = builtin_commands.hostSlashCommandCount(
-            io_mod.getenv(builtin_commands.slash_commands_env),
-            &app.host_slash_specs,
-        );
+        const host_slash_list = io_mod.getenv(builtin_commands.slash_commands_env);
+        app.host_slash_count = builtin_commands.hostSlashCommandCount(host_slash_list, &app.host_slash_specs);
         app.input_runtime.picker.model_command = command_specs.registryHasKind(app.slashRegistry(), .model);
         app.input_runtime.picker.provider_command = command_specs.registryHasKind(app.slashRegistry(), .provider);
         app.input_runtime.picker.login_command = command_specs.registryHasKind(app.slashRegistry(), .login);
@@ -716,6 +714,10 @@ const App = struct {
             launch.modifiers.additional_directories,
             launch.modifiers.saved_directories_suppressed,
         );
+        var slash_warning_buf: [256]u8 = undefined;
+        if (builtin_commands.hostSlashCommandWarning(&slash_warning_buf, host_slash_list, app.host_slash_count)) |warning| {
+            try app.writeDomainNotice(.{ .topic = "commands", .tone = .warning, .body = warning }, true);
+        }
         if (comptime host_target.is_wasm) {
             app.host_tools = try js_host_term_tools.TermHostTools.load(
                 alloc,

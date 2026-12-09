@@ -210,14 +210,32 @@ pub fn registryHasKind(registry: SlashRegistry, kind: SlashKind) bool {
 fn slashListNames(list: []const u8, spec: SlashSpec) bool {
     var names = std.mem.tokenizeAny(u8, list, ", \t\r\n");
     while (names.next()) |raw| {
-        const name = if (raw[0] == '/') raw[1..] else raw;
-        if (name.len == 0) continue;
-        if (std.ascii.eqlIgnoreCase(name, spec.command[1..])) return true;
-        for (spec.aliases) |alias| {
-            if (std.ascii.eqlIgnoreCase(name, alias[1..])) return true;
-        }
+        if (slashNameMatches(raw, spec)) return true;
     }
     return false;
+}
+
+fn slashNameMatches(raw: []const u8, spec: SlashSpec) bool {
+    const name = if (raw[0] == '/') raw[1..] else raw;
+    if (name.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(name, spec.command[1..])) return true;
+    for (spec.aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(name, alias[1..])) return true;
+    }
+    return false;
+}
+
+/// The first name in a keep list that is no command or alias in `registry`, so a typo can be reported.
+pub fn firstUnknownSlashName(registry: SlashRegistry, keep: []const u8) ?[]const u8 {
+    var names = std.mem.tokenizeAny(u8, keep, ", \t\r\n");
+    outer: while (names.next()) |raw| {
+        if (raw.len == 1 and raw[0] == '/') return raw;
+        for (registry.commands) |spec| {
+            if (slashNameMatches(raw, spec)) continue :outer;
+        }
+        return raw;
+    }
+    return null;
 }
 
 pub const HelpMenu = struct {
@@ -1910,6 +1928,12 @@ test "help tabs cycle only through categories with commands" {
     try std.testing.expect(seen_null);
     try std.testing.expect(!helpCategoryVisible(kept, .account));
     try std.testing.expect(!helpCategoryVisible(kept, .model));
+}
+
+test "unknown keep-list names are found for the startup warning" {
+    try std.testing.expectEqualStrings("nope", firstUnknownSlashName(testSlashRegistry(), " /help, clear,EXIT,nope ").?);
+    try std.testing.expectEqualStrings("/hlep", firstUnknownSlashName(testSlashRegistry(), "/hlep").?);
+    try std.testing.expect(firstUnknownSlashName(testSlashRegistry(), "help,/clear,EXIT") == null);
 }
 
 test "kept slash registry limits help, completion and lookup to the kept commands" {

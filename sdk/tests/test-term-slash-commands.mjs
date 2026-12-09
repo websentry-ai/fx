@@ -99,7 +99,7 @@ for (const slashCommands of [[], ["help", ""], ["/help clear"], "help", [1]]) {
 
   kept.terminal.screen = "";
   kept.runtime.write("/version\r");
-  await kept.waitFor(/Unknown command/, "a hidden command typed in full is not unknown");
+  await kept.waitFor(/Unknown command/, "a hidden command typed in full runs as unknown");
   kept.runtime.dispose?.();
 }
 
@@ -129,7 +129,34 @@ for (const slashCommands of [[], ["help", ""], ["/help clear"], "help", [1]]) {
     assert.doesNotMatch(demo.plain(), /Models \d|Providers \d|Models unavailable/, `${typed} opened a picker`);
     await demo.settle();
   }
+
+  // Ctrl+P is the model catalog's shortcut, so it stays closed with /model hidden.
+  demo.terminal.screen = "";
+  demo.runtime.write("\x10");
+  await demo.settle();
+  await demo.settle();
+  assert.doesNotMatch(demo.plain(), /Models \d|Models unavailable|Loading models/, "Ctrl+P opened the model catalog");
   demo.runtime.dispose?.();
+}
+
+{
+  // Without /help, the banner doesn't point to it.
+  const noHelp = await start({ slashCommands: ["clear", "new"] });
+  await noHelp.settle();
+  assert.match(noHelp.plain(), /𝒇x/, "startup banner");
+  assert.doesNotMatch(noHelp.plain(), /Run \/help/, "the banner points to a hidden /help");
+  noHelp.runtime.dispose?.();
+}
+
+{
+  // A keep list with no real command keeps everything and says why.
+  const typo = await start({ slashCommands: ["hlep", "claer"] });
+  await typo.waitFor(/FX_SLASH_COMMANDS names no slash command \(first: hlep\)/, "the typo is reported");
+  typo.terminal.screen = "";
+  typo.runtime.write("/");
+  await typo.waitFor(/Commands \d+/, "the picker opens");
+  assert.ok(Number(/Commands (\d+)/.exec(typo.plain())[1]) > 30, "a list with no real command keeps every command");
+  typo.runtime.dispose?.();
 }
 
 {
@@ -138,7 +165,12 @@ for (const slashCommands of [[], ["help", ""], ["/help clear"], "help", [1]]) {
   all.terminal.screen = "";
   all.runtime.write("/");
   await all.waitFor(/Commands \d+/, "the default picker opens");
-  assert.ok(Number(/Commands (\d+)/.exec(all.plain())[1]) > 30, "the default picker hides built-in commands");
+  assert.ok(Number(/Commands (\d+)/.exec(all.plain())[1]) > 30, "the default picker shows every built-in command");
+  all.runtime.write("\x1b");
+  await all.settle();
+  all.terminal.screen = "";
+  all.runtime.write("\x10");
+  await all.waitFor(/Models \d|Models unavailable|Loading models/, "Ctrl+P opens the model catalog when /model is kept");
   all.runtime.dispose?.();
 }
 

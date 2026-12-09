@@ -1358,11 +1358,15 @@ pub fn Bindings(comptime App: type) type {
                 };
                 option_count += 1;
             }
-            options_buf[option_count] = .{
-                .label = "Change model",
-                .description = "Open the model picker and leave this prompt stopped.",
-            };
-            option_count += 1;
+            // The picker opens only where the host keeps /model.
+            const can_change_model = if (comptime @hasField(App, "input_runtime")) app.input_runtime.picker.model_command else true;
+            if (can_change_model) {
+                options_buf[option_count] = .{
+                    .label = "Change model",
+                    .description = "Open the model picker and leave this prompt stopped.",
+                };
+                option_count += 1;
+            }
             options_buf[option_count] = .{
                 .label = "Try again later",
                 .description = "Stop this prompt and try again later.",
@@ -1490,6 +1494,7 @@ pub fn Bindings(comptime App: type) type {
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.model_picker_draft != null) return;
                 }
+                if (!app.input_runtime.picker.model_command) return;
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
         }

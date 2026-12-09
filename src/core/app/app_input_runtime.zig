@@ -2305,6 +2305,8 @@ pub fn Runtime(comptime App: type) type {
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App) bool {
+            // A host that hides /model also hides the Ctrl+P catalog that does the same thing.
+            if (!app.input_runtime.picker.model_command) return true;
             if (settingsMenuActive(app) or helpMenuActive(app) or
                 skillsMenuActive(app) or sessionMenuActive(app) or mcpMenuActive(app)) return true;
             if (comptime @hasField(App, "auth")) {

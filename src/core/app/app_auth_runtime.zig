@@ -93,6 +93,23 @@ pub const PendingPromptCredentialReadiness = enum {
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        /// Whether the host keeps a slash command that signs in, so notices can point to it.
+        fn signInCommandKept(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return true;
+            return app.input_runtime.picker.login_command or app.input_runtime.picker.provider_command;
+        }
+
+        fn missingInteractiveCredentialMessage(app: *const App, provider: model_provider.ProviderId) []const u8 {
+            if (provider == .configured) return "Configured provider authentication is unavailable. Check settings.json and its environment variable.";
+            if (!signInCommandKept(app)) return credentials.missing_credential_without_commands_message;
+            return switch (provider) {
+                .gateway => credentials.missing_interactive_credential_message,
+                .codex => credentials.missing_chatgpt_interactive_credential_message,
+                .grok => credentials.missing_grok_interactive_credential_message,
+                .configured => unreachable,
+            };
+        }
+
         fn compactionOwnsCredentialFeedback(app: *const App) bool {
             return if (comptime @hasField(App, "submission")) app.submission.compaction_pending else false;
         }
@@ -175,19 +192,16 @@ pub fn Runtime(comptime App: type) type {
                 .missing => try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .warning,
-                    .body = switch (provider) {
-                        .gateway => credentials.missing_interactive_credential_message,
-                        .codex => credentials.missing_chatgpt_interactive_credential_message,
-                        .grok => credentials.missing_grok_interactive_credential_message,
-                        .configured => "Configured provider authentication is unavailable. Check settings.json and its environment variable.",
-                    },
+                    .body = missingInteractiveCredentialMessage(app, provider),
                 }, true),
                 .failed => |failure| {
                     const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
                     const message = if (auth_runtime.preparationError(classified)) |err|
                         auth_runtime.preparationFailureNotice(err).?
+                    else if (signInCommandKept(app))
+                        "Authentication is unavailable. Run /provider to repair this source."
                     else
-                        "Authentication is unavailable. Run /provider to repair this source.";
+                        "Authentication is unavailable.";
                     debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
                     const body = try std.fmt.allocPrint(app.alloc, "{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
                     defer app.alloc.free(body);
@@ -203,12 +217,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .warning,
-                    .body = if (provider == .configured)
-                        "Configured provider authentication is unavailable. Check settings.json and its environment variable."
-                    else if (provider == .grok)
-                        credentials.missing_grok_interactive_credential_message
-                    else
-                        credentials.missing_chatgpt_interactive_credential_message,
+                    .body = missingInteractiveCredentialMessage(app, provider),
                 }, true);
                 app.shell.render_requests.request(.footer);
                 return false;
@@ -220,7 +229,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = credentials.missing_interactive_credential_message,
+                    .body = missingInteractiveCredentialMessage(app, .gateway),
                 }, true);
             } else if (!app.auth.pickerView().active) {
                 try app.auth.refreshSourceInventory(app.alloc);
