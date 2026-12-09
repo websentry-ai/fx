@@ -231,29 +231,42 @@ class WebSocket extends Native {
     this.binaryType = "arraybuffer";
     this._wrapped = new Map();
   }
-  on(event, listener) {
-    const wrapped = event === "message" ? (e) => listener.call(this, toNode(e.data), typeof e.data !== "string")
-      : event === "close" ? (e) => listener.call(this, e.code, globalThis.Buffer.from(e.reason || ""))
-      : event === "error" ? (e) => listener.call(this, e.error || new Error("WebSocket error"))
-      : () => listener.call(this);
-    this._wrapped.set(listener, { event, wrapped });
+  // ws listeners get Node-style arguments; each is kept per event so off() finds it.
+  _listen(event, listener, once) {
+    if (typeof listener !== "function") throw new TypeError("The listener must be a function");
+    const args = event === "message" ? (e) => [toNode(e.data), typeof e.data !== "string"]
+      : event === "close" ? (e) => [e.code, globalThis.Buffer.from(e.reason || "")]
+      : event === "error" ? (e) => [e.error || new Error("WebSocket error")]
+      : () => [];
+    const wrapped = (e) => {
+      if (once) this.off(event, listener);
+      listener.apply(this, args(e));
+    };
+    if (!this._wrapped.has(event)) this._wrapped.set(event, new Map());
+    const listeners = this._wrapped.get(event);
+    if (listeners.has(listener)) this.removeEventListener(event, listeners.get(listener));
+    listeners.set(listener, wrapped);
     this.addEventListener(event, wrapped);
     return this;
   }
-  addListener(event, listener) { return this.on(event, listener); }
-  once(event, listener) {
-    const once = (...args) => { this.off(event, once); listener.apply(this, args); };
-    this._wrapped.set(listener, { event, wrapped: null });
-    return this.on(event, once);
-  }
+  on(event, listener) { return this._listen(event, listener, false); }
+  addListener(event, listener) { return this._listen(event, listener, false); }
+  once(event, listener) { return this._listen(event, listener, true); }
   off(event, listener) {
-    const entry = this._wrapped.get(listener);
-    if (entry && entry.wrapped) this.removeEventListener(event, entry.wrapped);
-    this._wrapped.delete(listener);
+    const listeners = this._wrapped.get(event);
+    const wrapped = listeners && listeners.get(listener);
+    if (wrapped) {
+      this.removeEventListener(event, wrapped);
+      listeners.delete(listener);
+    }
     return this;
   }
   removeListener(event, listener) { return this.off(event, listener); }
-  removeAllListeners() { for (const [listener, { event }] of this._wrapped) this.off(event, listener); return this; }
+  removeAllListeners(event) {
+    const events = event === undefined ? [...this._wrapped.keys()] : [event];
+    for (const name of events) for (const listener of [...(this._wrapped.get(name) || new Map()).keys()]) this.off(name, listener);
+    return this;
+  }
   send(data, options, callback) {
     if (typeof options === "function") callback = options;
     try { super.send(data); if (callback) queueMicrotask(() => callback()); } catch (error) { if (callback) queueMicrotask(() => callback(error)); else throw error; }
@@ -1245,6 +1258,9 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
         // others sit in a folder of their own.
         const hoisted = !versionsOf.has(name) && !fs.existsSync(`/node_modules/${name}`);
         const dir = hoisted ? `/node_modules/${name}` : `/node_modules/.store/${real.replace("/", "+")}@${picked.version}/node_modules/${name}`;
+        if (!PACKAGE_NAME.test(name) || !/^\/node_modules\/[^.]/.test(dir) || dir.split("/").some((part) => part === "." || part === "..")) {
+          throw new Error(`${name} cannot be installed at ${dir}`);
+        }
         if (hoisted) versionsOf.set(name, []);
         await unpackTarball(picked.dist.tarball, picked.dist.integrity, fs, dir);
         let own;
@@ -1291,7 +1307,10 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
           }
           throw Object.assign(new Error(`Cannot find package '${name}' imported from ${owner.dir}`), { code: "MODULE_NOT_FOUND" });
         }
+        // A dependency's name becomes its folder, so only real npm names install.
+        if (!PACKAGE_NAME.test(name)) throw new Error(`${owner.manifest?.name ?? owner.dir} depends on ${name}, which is not a valid npm package name`);
         const { real, range } = parseSpec(name, spec);
+        if (!PACKAGE_NAME.test(real)) throw new Error(`${name}@${spec} names ${real}, which is not a valid npm package name`);
         semver ??= loadSemver();
         const wanted = range === "" || range === "*" ? "latest" : range;
         const ranges = await semver;

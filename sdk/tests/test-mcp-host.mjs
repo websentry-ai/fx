@@ -168,6 +168,56 @@ for (const [address, family] of [["10.1.2.3", "ipv4"], ["11.0.0.1", "ipv4"], ["1
   assert.equal(lists[1].check(address, family), lists[0].check(address, family), `BlockList.check(${address})`);
 }
 
+// ws listeners: a once() listener can be removed before it fires, and
+// listeners for one event don't affect the same function on another.
+class FakeNativeWebSocket extends EventTarget {
+  constructor(url) { super(); this.url = url; }
+  send() {}
+  close() {}
+}
+const realWebSocket = globalThis.WebSocket;
+globalThis.WebSocket = FakeNativeWebSocket;
+const wsFile = `${await mkdtemp(`${tmpdir()}/mcp-host-ws-`)}/ws.mjs`;
+await writeFile(wsFile, vm.runInContext("WS_SHIM", context));
+const { WebSocket: ShimWebSocket } = await import(wsFile);
+globalThis.WebSocket = realWebSocket;
+const socket = new ShimWebSocket("wss://example.com");
+const calls = [];
+const dropped = () => calls.push("dropped");
+socket.once("message", dropped);
+socket.off("message", dropped);
+socket.dispatchEvent(Object.assign(new Event("message"), { data: "a" }));
+assert.deepEqual(calls, [], "a removed once() listener does not fire");
+const onceListener = (data, isBinary) => calls.push(["once", String(data), isBinary]);
+socket.once("message", onceListener);
+socket.dispatchEvent(Object.assign(new Event("message"), { data: "b" }));
+socket.dispatchEvent(Object.assign(new Event("message"), { data: "c" }));
+assert.deepEqual(calls, [["once", "b", false]], "a once() listener fires once with ws arguments");
+const shared = (...args) => calls.push(["shared", args.length]);
+socket.on("open", shared);
+socket.on("close", shared);
+socket.off("open", shared);
+socket.dispatchEvent(new Event("open"));
+socket.dispatchEvent(Object.assign(new Event("close"), { code: 1000, reason: "" }));
+assert.deepEqual(calls.at(-1), ["shared", 2], "off() for one event leaves the same listener on another");
+assert.equal(calls.filter((call) => call[0] === "shared").length, 1);
+socket.on("message", shared);
+socket.removeAllListeners();
+socket.dispatchEvent(Object.assign(new Event("message"), { data: "d" }));
+socket.dispatchEvent(Object.assign(new Event("close"), { code: 1000, reason: "" }));
+assert.equal(calls.filter((call) => call[0] === "shared").length, 1, "removeAllListeners() removes every listener");
+
+// A dependency's name becomes its install folder, so names that are not
+// npm package names are refused before anything installs.
+const packageName = vm.runInContext("PACKAGE_NAME", context);
+for (const bad of ["..", "../evil", "@scope/..", "@../x", ".hidden", "a/b", "@scope/a/b", "UPPER"]) {
+  assert.equal(packageName.test(bad), false, `${bad} is not a package name`);
+}
+for (const good of ["zod", "@modelcontextprotocol/sdk", "lodash.merge", "a-b_c~d"]) assert.equal(packageName.test(good), true, `${good} is a package name`);
+assert.match(workerSource, /if \(!PACKAGE_NAME\.test\(name\)\) throw new Error\(`\$\{owner\.manifest/, "dependency names are checked");
+assert.match(workerSource, /if \(!PACKAGE_NAME\.test\(real\)\) throw/, "alias targets are checked");
+assert.match(workerSource, /cannot be installed at/, "install folders stay under /node_modules");
+
 // require() of an ES module: CommonJS gets module.exports back when the
 // default export holds every named export, and the namespace otherwise.
 const interop = vm.runInContext("interop", context);
