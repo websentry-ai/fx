@@ -72,6 +72,17 @@ async function fetchBounded(url, limit, label, integrity) {
   return readBounded(response.body, limit, label);
 }
 
+// A dependency as esm.sh builds it for a browser, but with Node's export
+// conditions, because the package runs here the way `npx` runs it. Without
+// "node", MCP SDK v2 picks its browser shims, whose process refuses stdio.
+// esm.sh passes the condition on to every module that build imports.
+function esmDependencyUrl(dependencies, specifier) {
+  const parts = specifier.split("/");
+  const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  const range = dependencies[name] ? `@${encodeURIComponent(dependencies[name])}` : "";
+  return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022&conditions=node`;
+}
+
 function integrityMetadata(integrity) {
   if (typeof integrity !== "string") throw new Error("the npm package has no integrity hash");
   const entries = integrity.trim().split(/\s+/).flatMap((entry) => {
@@ -267,12 +278,7 @@ export default { createRequire };`),
   if (Object.values(dependencies).some((version) => typeof version !== "string")) {
     throw new Error(`${pkg} has invalid dependencies`);
   }
-  const dependencyUrl = (specifier) => {
-    const parts = specifier.split("/");
-    const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
-    const range = dependencies[name] ? `@${encodeURIComponent(dependencies[name])}` : "";
-    return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022`;
-  };
+  const dependencyUrl = (specifier) => esmDependencyUrl(dependencies, specifier);
   const resolveFile = (from, specifier) => {
     const base = path.resolve(path.dirname(from), specifier);
     for (const candidate of [base, `${base}.js`, `${base}.mjs`, `${base}/index.js`]) {
