@@ -27,6 +27,16 @@ const integrityMetadata = vm.runInContext("integrityMetadata", context);
 const readBounded = vm.runInContext("readBounded", context);
 const unpackTar = vm.runInContext("unpackTar", context);
 const unpackTarball = vm.runInContext("unpackTarball", context);
+const esmDependencyUrl = vm.runInContext("esmDependencyUrl", context);
+
+// Dependencies resolve with Node's export conditions. MCP SDK v2 maps its
+// "_shims" to a stdio-refusing stub under "browser" alone.
+assert.equal(
+  esmDependencyUrl({ "@modelcontextprotocol/server": "^2.3.1" }, "@modelcontextprotocol/server/stdio"),
+  "https://esm.sh/@modelcontextprotocol/server@%5E2.3.1/stdio?target=es2022&conditions=node",
+);
+assert.equal(esmDependencyUrl({ zod: "^4.0.0" }, "zod"), "https://esm.sh/zod@%5E4.0.0?target=es2022&conditions=node");
+assert.equal(esmDependencyUrl({}, "undeclared/sub"), "https://esm.sh/undeclared/sub?target=es2022&conditions=node");
 
 const bytes = new TextEncoder().encode("trusted package");
 const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("base64");

@@ -48,6 +48,8 @@ tools. After any merge or rebase from upstream, run:
   a classic worker, from a tarball the browser fetches. A remote server connects
   over HTTP or SSE and signs in with dynamic client registration and PKCE.
   Every tool call passes the gate the host supplies.
+  The frame loads an npm server's dependencies from esm.sh with Node's export
+  conditions, so MCP SDK v2 servers get the stdio shims `npx` would give them.
 - src/core/hosts/js_host_tool_review.zig (new), src/core/tooling/tool_admission.zig,
   src/core/app/app_agent_runtime.zig, src/main.zig,
   src/core/permissions/permission_request.zig, sdk/fx-sdk.js, sdk/fx-sdk.d.ts:
