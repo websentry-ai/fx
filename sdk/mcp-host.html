@@ -148,7 +148,7 @@ ${names.map((imported) => `export const ${imported} = stub;`).join("\n")}`);
 // loads, and are stubs that throw when used when it does not.
 function maybeAvailable(name, names = []) {
   return blobUrl(`let m = null;
-try { m = await import(${JSON.stringify(`${ESM}/node/${name}.mjs`)}); } catch {}
+try { m = await import(${JSON.stringify(`${ESM}/node/${name}.mjs`)}); } catch (error) { console.debug("node:${name} has no browser polyfill; its names throw when used", error); }
 const fail = function () { throw new Error("node:${name} is not available in a browser"); };
 const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
 const d = m ? (m.default ?? m) : stub;
@@ -1274,7 +1274,8 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
     if (entry.used) return entry;
     entry.used = true;
     for (const name of Object.keys(entry.dependencies)) {
-      if (!packageShims[name]) resolveDependency(entry, name).catch(() => {});
+      // A prefetch failure is raised again, with context, when the package is imported.
+      if (!packageShims[name]) resolveDependency(entry, name).catch((error) => console.debug(`prefetch of ${name} failed`, error));
     }
     return entry;
   };
@@ -1331,7 +1332,10 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
           const target = path.resolve(base, main);
           for (const candidate of [target, `${target}.js`, `${target}.cjs`, `${target}.json`, `${target}/index.js`]) if (isFile(candidate)) return candidate;
         }
-      } catch {}
+      } catch (error) {
+        // An unreadable package.json falls back to index files, as Node does.
+        console.debug(`unreadable ${base}/package.json`, error);
+      }
     }
     for (const index of ["index.js", "index.cjs", "index.mjs", "index.json"]) if (isFile(`${base}/${index}`)) return `${base}/${index}`;
     throw Object.assign(new Error(`Cannot find module '${specifier}' from ${from}`), { code: "MODULE_NOT_FOUND" });
@@ -1394,7 +1398,10 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
           return names.filter((name) => !exported.has(name));
         }
       }
-    } catch {}
+    } catch (error) {
+      // A file the lexer can't parse falls back to the textual check below.
+      console.debug(`could not read the exports of ${file}`, error);
+    }
     return names.filter((name) => !mentions(file, name));
   };
   const nodeBuildFor = (dependency, subpath, found, names) => {
@@ -1538,7 +1545,7 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
       if (isFile(`${dir}/package.json`)) {
         let type;
-        try { type = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).type; } catch {}
+        try { type = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).type; } catch (error) { console.debug(`unreadable ${dir}/package.json`, error); }
         if (type === "module") return false;
         if (type === "commonjs") return true;
         break;
