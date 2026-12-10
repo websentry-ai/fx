@@ -13,32 +13,430 @@
   visitor's browser. A meta CSP cannot carry that directive.
   It may also eval: the servers' own libraries do (es-module-lexer, ajv), and
   the code here is already the package's own.
+  worker-src is data: alone: the one worker, a server's, starts from a data:
+  URL because Chrome leaves crypto.subtle and crypto.randomUUID out of a
+  worker started from this opaque origin's blob: URLs, and servers such as
+  context7 and figma need them. Nothing here starts a worker from blob:.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://esm.sh; connect-src https:; worker-src blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://esm.sh; connect-src https:; worker-src data:">
 </head>
 <body>
 <script type="text/plain" id="server-worker">
 // One npm MCP server, run the way `npx` runs it: the package's published files
 // are unpacked onto an in-memory disk and loaded with their real file URLs; its
-// dependencies come from esm.sh; Node's fs is that disk; stdin/stdout are
-// postMessage.
+// dependencies come from esm.sh, except the MCP SDK's v2 packages, which are
+// unpacked too and resolved with Node's export conditions; Node's fs is that
+// disk; stdin/stdout are postMessage.
 const ESM = "https://esm.sh";
 const MAX_METADATA_BYTES = 1024 * 1024;
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 128 * 1024 * 1024;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
-const MAX_FILES = 4096;
+const MAX_FILES = 16384;
+// One budget for every package a server unpacks, and for its registry lookups.
+// The largest of 94 popular servers needs 319 packages, 23,601 files, 209 MB unpacked and 50 MB of metadata.
+const MAX_TOTAL_FILES = 32768;
+const MAX_TOTAL_UNPACKED_BYTES = 256 * 1024 * 1024;
+const MAX_PACKUMENTS = 512;
+const MAX_PACKAGES = 512;
+const MAX_PACKUMENT_BYTES = 32 * 1024 * 1024;
+const MAX_TOTAL_PACKUMENT_BYTES = 96 * 1024 * 1024;
+let totalFiles = 0;
+let totalBytes = 0;
+let totalPackumentBytes = 0;
 const BUILTINS = new Set(["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "perf_hooks", "process", "querystring", "readline", "sqlite", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]);
+// More Node modules. esm.sh may not polyfill each one, so a failed load gives
+// the module's names as stubs that throw when used.
+const MORE_BUILTINS = new Set(["assert/strict", "cluster", "console", "constants", "dgram", "diagnostics_channel", "dns/promises", "domain", "http2", "inspector", "path/posix", "path/win32", "punycode", "readline/promises", "repl", "stream/consumers", "stream/promises", "stream/web", "sys", "timers/promises", "trace_events", "util/types", "wasi", "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_writable"]);
+for (const name of MORE_BUILTINS) BUILTINS.add(name);
 // Node modules no browser can back. Importing one works; calling it throws.
 const NO_BROWSER = new Set(["child_process", "dns", "net", "sqlite", "tls", "v8", "vm", "worker_threads"]);
+// The server's own package and the MCP SDK packages resolve like Node does: the
+// SDK v2 browser build's stdio transport throws, and the Node build reads the
+// patched process.
+const NODE_CONDITIONS = ["node", "import", "module-sync", "default"];
+const REQUIRE_CONDITIONS = ["node", "require", "module-sync", "default"];
+// Every other package: its Web Worker build, then its browser build (which may use document).
+const BROWSER_CONDITIONS = ["worker", "browser", "import", "module", "default"];
+const BROWSER_REQUIRE_CONDITIONS = ["worker", "browser", "require", "default"];
+const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+// semver picks the version of every dependency, so it comes from npm with a pinned hash, not from esm.sh.
+const SEMVER_TARBALL = "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz";
+const SEMVER_INTEGRITY = "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==";
+const isNodeResolved = (name) => name.startsWith("@modelcontextprotocol/");
+
+function splitSpecifier(specifier) {
+  const parts = specifier.split("/");
+  const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  // "pkg/" names the package itself, never a builtin of that name.
+  const rest = specifier.slice(name.length).replace(/^\/$/, "");
+  return { name, subpath: rest ? `.${rest}` : "." };
+}
+
+// Node's PACKAGE_TARGET_RESOLVE for the given conditions; null when nothing matches.
+function exportTarget(target, conditions, star, bare = false) {
+  if (typeof target === "string") {
+    if (!target.startsWith("./") && !(bare && !target.startsWith(".") && !target.startsWith("/") && !target.includes(":"))) return null;
+    return star === undefined ? target : target.replaceAll("*", star);
+  }
+  if (Array.isArray(target)) {
+    for (const entry of target) {
+      const found = exportTarget(entry, conditions, star, bare);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (target && typeof target === "object") {
+    for (const [key, value] of Object.entries(target)) {
+      if (conditions.includes(key)) {
+        const found = exportTarget(value, conditions, star, bare);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function matchMap(map, key, conditions, bare = false) {
+  if (Object.hasOwn(map, key) && !key.includes("*")) return exportTarget(map[key], conditions, undefined, bare);
+  let best;
+  for (const pattern of Object.keys(map)) {
+    const star = pattern.indexOf("*");
+    if (star === -1 || pattern.indexOf("*", star + 1) !== -1) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (key.length >= pattern.length && key.startsWith(prefix) && key.endsWith(suffix) && (!best || prefix.length > best.prefix.length)) {
+      best = { pattern, prefix, star: key.slice(prefix.length, key.length - suffix.length) };
+    }
+  }
+  return best ? exportTarget(map[best.pattern], conditions, best.star, bare) : null;
+}
+
+// The file a package exports for `subpath` ("." or "./x"), relative to the package.
+function resolveExports(manifest, subpath, conditions) {
+  const exports = manifest.exports;
+  if (exports === undefined || exports === null) {
+    if (subpath !== ".") return subpath;
+    return typeof manifest.main === "string" ? `./${manifest.main.replace(/^\.\//, "")}` : "./index.js";
+  }
+  const sugar = typeof exports === "string" || Array.isArray(exports) || !Object.keys(exports).some((key) => key.startsWith("."));
+  const found = matchMap(sugar ? { ".": exports } : exports, subpath, conditions);
+  if (!found) throw new Error(`${manifest.name} does not export ${subpath} for ${conditions.join(", ")}`);
+  return found;
+}
+
+// What a package's "#name" import maps to: a file relative to the package, or a bare specifier.
+function resolveImports(manifest, specifier, conditions) {
+  const found = manifest.imports && typeof manifest.imports === "object" ? matchMap(manifest.imports, specifier, conditions, true) : null;
+  if (!found) throw new Error(`${manifest.name} does not map ${specifier}`);
+  return found;
+}
+
+// The version of an abbreviated npm packument that `spec` (a dist-tag, version or range) picks.
+function pickVersion(packument, spec, semver) {
+  const tags = packument["dist-tags"] || {};
+  const versions = Object.keys(packument.versions || {});
+  const wanted = spec === "" || spec === "*" ? "latest" : spec;
+  const version = Object.hasOwn(tags, wanted) ? tags[wanted] : semver.maxSatisfying(versions, wanted);
+  if (!version || !packument.versions[version]) throw new Error(`${packument.name} has no version matching ${spec}`);
+  return packument.versions[version];
+}
 
 const blobUrl = (code) => URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
 
-function unavailable(name) {
-  return blobUrl(`const fail = () => { throw new Error("node:${name} is not available in a browser"); };
+// A stub for a Node module no browser can back, with the named exports an
+// import asks for, so the import links and only a call fails.
+function unavailable(name, names = []) {
+  return blobUrl(`const fail = function () { throw new Error("node:${name} is not available in a browser"); };
 const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
-export default stub;`);
+export default stub;
+${names.map((imported) => `export const ${imported} = stub;`).join("\n")}`);
 }
+
+// A Node module esm.sh may not polyfill: its names come from esm.sh when it
+// loads, and are stubs that throw when used when it does not.
+function maybeAvailable(name, names = []) {
+  return blobUrl(`let m = null;
+try { m = await import(${JSON.stringify(`${ESM}/node/${name}.mjs`)}); } catch (error) { console.debug("node:${name} has no browser polyfill; its names throw when used", error); }
+const fail = function () { throw new Error("node:${name} is not available in a browser"); };
+const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
+const d = m ? (m.default ?? m) : stub;
+export default d;
+${names.map((imported) => `export const ${imported} = m ? (m.${imported} ?? d.${imported}) : stub;`).join("\n")}`);
+}
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+// Named exports of `object`'s properties. Each goes through a local binding,
+// because a name such as "static" can be exported but not declared.
+const exportsOf = (object, names) => names.map((name, i) => `const _e${i} = ${object}[${JSON.stringify(name)}];\nexport { _e${i} as ${name} };`).join("\n");
+// What node:stream exports.
+const STREAM_NAMES = ["Duplex", "PassThrough", "Readable", "Stream", "Transform", "Writable", "_isArrayBufferView", "_isUint8Array", "_uint8ArrayToBuffer", "addAbortSignal", "compose", "destroy", "duplexPair", "finished", "getDefaultHighWaterMark", "isDestroyed", "isDisturbed", "isErrored", "isReadable", "isWritable", "pipeline", "promises", "setDefaultHighWaterMark"];
+// Terminal escape sequences, as util.stripVTControlCharacters removes them.
+const ANSI_ESCAPES = /[\u001B\u009B][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/#&.:=?%@~_]*)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]))/g;
+
+// require() of an ES module namespace: what CommonJS code expects to get.
+function interop(namespace) {
+  const value = namespace.default;
+  if (value === undefined) return namespace;
+  const names = Object.keys(namespace).filter((key) => key !== "default" && key !== "__esModule");
+  if (names.length === 0) return value;
+  if (value !== null && (typeof value === "object" || typeof value === "function") && names.every((key) => key in value)) return value;
+  return namespace;
+}
+
+// node:diagnostics_channel: channels work; nothing outside the server subscribes.
+const DIAGNOSTICS_CHANNEL_SHIM = `const channels = new Map();
+export class Channel {
+  constructor(name) { this.name = name; this.subscribers = []; }
+  get hasSubscribers() { return this.subscribers.length > 0; }
+  subscribe(fn) { this.subscribers.push(fn); }
+  unsubscribe(fn) { const i = this.subscribers.indexOf(fn); if (i === -1) return false; this.subscribers.splice(i, 1); return true; }
+  publish(message) { for (const fn of [...this.subscribers]) fn(message, this.name); }
+  bindStore() {}
+  unbindStore() { return false; }
+  runStores(data, fn, thisArg, ...args) { return fn.apply(thisArg, args); }
+}
+export const channel = (name) => { if (!channels.has(name)) channels.set(name, new Channel(name)); return channels.get(name); };
+export const hasSubscribers = (name) => channel(name).hasSubscribers;
+export const subscribe = (name, fn) => channel(name).subscribe(fn);
+export const unsubscribe = (name, fn) => channel(name).unsubscribe(fn);
+export const tracingChannel = (name) => {
+  const events = ["start", "end", "asyncStart", "asyncEnd", "error"];
+  const traced = Object.fromEntries(events.map((event) => [event, typeof name === "string" ? channel("tracing:" + name + ":" + event) : name[event]]));
+  return {
+    ...traced,
+    get hasSubscribers() { return events.some((event) => traced[event].hasSubscribers); },
+    subscribe(handlers) { for (const event of events) if (handlers[event]) traced[event].subscribe(handlers[event]); },
+    unsubscribe(handlers) { for (const event of events) if (handlers[event]) traced[event].unsubscribe(handlers[event]); return true; },
+    traceSync(fn, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+    tracePromise(fn, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+    traceCallback(fn, position, context, thisArg, ...args) { return fn.apply(thisArg, args); },
+  };
+};
+export default { Channel, channel, hasSubscribers, subscribe, unsubscribe, tracingChannel };`;
+
+// The names an import or re-export statement takes from a module: { a, b as c }.
+function importedNames(statement) {
+  const braces = /^\s*(?:import|export)\s*(?:type\s+)?(?:[\w$]+\s*,\s*)?\{([^}]*)\}/.exec(statement);
+  if (!braces) return [];
+  return braces[1].split(",")
+    .map((part) => part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim())
+    .filter((imported) => /^[A-Za-z_$][\w$]*$/.test(imported) && imported !== "default");
+}
+
+// The ws package in a browser: its client is the browser's WebSocket with
+// ws's listener API on top; a WebSocket server cannot run, so it throws.
+const WS_SHIM = `const Native = globalThis.WebSocket;
+const toNode = (data) => (typeof data === "string" ? data : globalThis.Buffer.from(data));
+class WebSocket extends Native {
+  constructor(url, protocols, options) {
+    if (protocols && typeof protocols === "object" && !Array.isArray(protocols)) protocols = undefined;
+    super(String(url), protocols);
+    this.binaryType = "arraybuffer";
+    this._wrapped = new Map();
+  }
+  // ws listeners get Node-style arguments; each is kept per event so off() finds it.
+  _listen(event, listener, once) {
+    if (typeof listener !== "function") throw new TypeError("The listener must be a function");
+    const args = event === "message" ? (e) => [toNode(e.data), typeof e.data !== "string"]
+      : event === "close" ? (e) => [e.code, globalThis.Buffer.from(e.reason || "")]
+      : event === "error" ? (e) => [e.error || new Error("WebSocket error")]
+      : () => [];
+    const wrapped = (e) => {
+      if (once) this.off(event, listener);
+      listener.apply(this, args(e));
+    };
+    if (!this._wrapped.has(event)) this._wrapped.set(event, new Map());
+    const listeners = this._wrapped.get(event);
+    if (listeners.has(listener)) this.removeEventListener(event, listeners.get(listener));
+    listeners.set(listener, wrapped);
+    this.addEventListener(event, wrapped);
+    return this;
+  }
+  on(event, listener) { return this._listen(event, listener, false); }
+  addListener(event, listener) { return this._listen(event, listener, false); }
+  once(event, listener) { return this._listen(event, listener, true); }
+  off(event, listener) {
+    const listeners = this._wrapped.get(event);
+    const wrapped = listeners && listeners.get(listener);
+    if (wrapped) {
+      this.removeEventListener(event, wrapped);
+      listeners.delete(listener);
+    }
+    return this;
+  }
+  removeListener(event, listener) { return this.off(event, listener); }
+  removeAllListeners(event) {
+    const events = event === undefined ? [...this._wrapped.keys()] : [event];
+    for (const name of events) for (const listener of [...(this._wrapped.get(name) || new Map()).keys()]) this.off(name, listener);
+    return this;
+  }
+  send(data, options, callback) {
+    if (typeof options === "function") callback = options;
+    try { super.send(data); if (callback) queueMicrotask(() => callback()); } catch (error) { if (callback) queueMicrotask(() => callback(error)); else throw error; }
+  }
+  ping() {}
+  pong() {}
+  terminate() { this.close(); }
+}
+const unavailable = (what) => class { constructor() { throw new Error(\`ws \${what} is not available in a browser\`); } };
+export const WebSocketServer = unavailable("WebSocketServer");
+export const Server = WebSocketServer;
+export const Receiver = unavailable("Receiver");
+export const Sender = unavailable("Sender");
+export const createWebSocketStream = () => { throw new Error("ws createWebSocketStream is not available in a browser"); };
+Object.assign(WebSocket, { WebSocket, WebSocketServer, Server, Receiver, Sender, createWebSocketStream });
+export { WebSocket };
+export default WebSocket;
+`;
+
+// undici in a browser: the browser's fetch and its classes. Dispatchers
+// (agents, pools, proxies) are accepted and do nothing, since the browser
+// makes the connections; undici.request() is fetch with undici's reply shape.
+const UNDICI_SHIM = `const g = globalThis;
+class Dispatcher {
+  constructor() {}
+  dispatch() { throw new Error("undici dispatchers are not available in a browser"); }
+  close() { return Promise.resolve(); }
+  destroy() { return Promise.resolve(); }
+  compose() { return this; }
+  on() { return this; }
+  once() { return this; }
+  off() { return this; }
+}
+export { Dispatcher };
+export class Agent extends Dispatcher {}
+export class Client extends Dispatcher {}
+export class Pool extends Dispatcher {}
+export class BalancedPool extends Dispatcher {}
+export class ProxyAgent extends Dispatcher {}
+export class EnvHttpProxyAgent extends Dispatcher {}
+export class RetryAgent extends Dispatcher {}
+let dispatcher = new Agent();
+export const setGlobalDispatcher = (value) => { dispatcher = value; };
+export const getGlobalDispatcher = () => dispatcher;
+export const fetch = (input, init) => g.fetch(input, init);
+export const Request = g.Request;
+export const Response = g.Response;
+export const Headers = g.Headers;
+export const FormData = g.FormData;
+export const File = g.File;
+export const WebSocket = g.WebSocket;
+export const EventSource = g.EventSource;
+const target = (url, options) => {
+  const base = typeof url === "string" ? url : String(url?.href ?? url?.origin ?? url);
+  return options.path ? new URL(options.path, base).href : base;
+};
+export async function request(url, options = {}) {
+  const response = await g.fetch(target(url, options), { method: options.method ?? "GET", headers: options.headers, body: options.body, signal: options.signal });
+  const headers = {};
+  response.headers.forEach((value, key) => { headers[key] = value; });
+  const body = {
+    json: () => response.json(),
+    text: () => response.text(),
+    arrayBuffer: () => response.arrayBuffer(),
+    blob: () => response.blob(),
+    bytes: async () => new Uint8Array(await response.arrayBuffer()),
+    dump: async () => { await response.body?.cancel(); },
+    async *[Symbol.asyncIterator]() {
+      if (!response.body) return;
+      const reader = response.body.getReader();
+      for (;;) { const { done, value } = await reader.read(); if (done) return; yield g.Buffer.from(value); }
+    },
+  };
+  return { statusCode: response.status, headers, trailers: {}, body };
+}
+class UndiciError extends Error {}
+export const errors = new Proxy({ UndiciError }, {
+  get: (known, name) => (typeof name !== "string" ? undefined : (known[name] ??= class extends UndiciError { constructor(message) { super(message); this.name = name; } })),
+});
+export default { Dispatcher, Agent, Client, Pool, BalancedPool, ProxyAgent, EnvHttpProxyAgent, RetryAgent, setGlobalDispatcher, getGlobalDispatcher, fetch, Request, Response, Headers, FormData, File, WebSocket, EventSource, request, errors };
+`;
+
+// node:net in a browser: the address helpers and BlockList work (servers use
+// them to refuse private addresses); sockets and servers throw when used.
+const NET_SHIM = `const v4 = (s) => {
+  const parts = s.split(".");
+  if (parts.length !== 4) return null;
+  let n = 0n;
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255) return null;
+    n = (n << 8n) | BigInt(part);
+  }
+  return n;
+};
+const v6 = (s) => {
+  const zone = s.indexOf("%");
+  const halves = (zone === -1 ? s : s.slice(0, zone)).split("::");
+  if (halves.length > 2) return null;
+  const groups = (part, last) => {
+    if (part === "") return [];
+    const out = [];
+    const pieces = part.split(":");
+    for (let i = 0; i < pieces.length; i += 1) {
+      const piece = pieces[i];
+      if (last && i === pieces.length - 1 && piece.includes(".")) {
+        const n = v4(piece);
+        if (n === null) return null;
+        out.push(Number(n >> 16n), Number(n & 0xffffn));
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(piece)) {
+        out.push(parseInt(piece, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const head = groups(halves[0], halves.length === 1);
+  const tail = halves.length === 2 ? groups(halves[1], true) : [];
+  if (!head || !tail) return null;
+  const gap = 8 - head.length - tail.length;
+  if (halves.length === 2 ? gap < 1 : gap !== 0) return null;
+  return [...head, ...new Array(halves.length === 2 ? gap : 0).fill(0), ...tail].reduce((n, g) => (n << 16n) | BigInt(g), 0n);
+};
+const MAPPED = 0xffffn << 32n;
+export const isIPv4 = (s) => typeof s === "string" && v4(s) !== null;
+export const isIPv6 = (s) => typeof s === "string" && v6(s) !== null;
+export const isIP = (s) => (isIPv4(s) ? 4 : isIPv6(s) ? 6 : 0);
+const parse = (address, family = "ipv4") => {
+  const kind = String(family).toLowerCase();
+  const n = kind === "ipv6" ? v6(String(address)) : kind === "ipv4" ? v4(String(address)) : null;
+  if (n === null) throw new TypeError("Invalid " + kind + " address: " + address);
+  return [kind, n];
+};
+export class BlockList {
+  #rules = [];
+  addAddress(address, family) {
+    const [kind, n] = parse(address, family);
+    this.#rules.push([kind, n, n]);
+  }
+  addRange(start, end, family) {
+    const [kind, from] = parse(start, family);
+    const [, to] = parse(end, family);
+    if (from > to) throw new RangeError("the range start must not be after its end");
+    this.#rules.push([kind, from, to]);
+  }
+  addSubnet(network, prefix, family) {
+    const [kind, n] = parse(network, family);
+    const bits = kind === "ipv6" ? 128n : 32n;
+    if (!Number.isInteger(prefix) || prefix < 0 || BigInt(prefix) > bits) throw new RangeError("invalid prefix " + prefix);
+    const host = (1n << (bits - BigInt(prefix))) - 1n;
+    const base = n & (((1n << bits) - 1n) ^ host);
+    this.#rules.push([kind, base, base | host]);
+  }
+  check(address, family) {
+    const [kind, n] = parse(address, family);
+    const candidates = [[kind, n]];
+    if (kind === "ipv4") candidates.push(["ipv6", MAPPED | n]);
+    else if (n >> 32n === 0xffffn) candidates.push(["ipv4", n & 0xffffffffn]);
+    return this.#rules.some(([rule, from, to]) => candidates.some(([k, v]) => k === rule && v >= from && v <= to));
+  }
+}
+const fail = function () { throw new Error("node:net sockets are not available in a browser"); };
+export const Server = fail, Socket = fail, SocketAddress = fail, Stream = fail, connect = fail, createConnection = fail,
+  createServer = fail, getDefaultAutoSelectFamily = fail, getDefaultAutoSelectFamilyAttemptTimeout = fail,
+  setDefaultAutoSelectFamily = fail, setDefaultAutoSelectFamilyAttemptTimeout = fail;
+export default { isIP, isIPv4, isIPv6, BlockList, Server, Socket, SocketAddress, Stream, connect, createConnection, createServer };`;
 
 async function readBounded(stream, limit, label) {
   if (!stream) throw new Error(`${label} had no response body`);
@@ -85,6 +483,24 @@ function integrityMetadata(integrity) {
   return entries.filter((entry) => entry.algorithm === strongest).map((entry) => entry.value).join(" ");
 }
 
+// The range a package declares for a name. As in npm, optionalDependencies
+// override dependencies of the same name.
+function declaredRange(entry, name) {
+  return entry.optional[name] ?? entry.dependencies[name] ?? entry.peers[name];
+}
+
+// The first version of a name installs where Node finds it from anywhere; any
+// other version goes in its own folder under /node_modules/.store.
+function installFolder(name, real, version, hoisted) {
+  const folder = hoisted
+    ? `/node_modules/${name}`
+    : `/node_modules/.store/${String(real).replace("/", "+")}@${version}/node_modules/${name}`;
+  if (!PACKAGE_NAME.test(name) || !PACKAGE_NAME.test(real) || typeof version !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+-]*$/.test(version)) {
+    throw new Error(`${name} cannot be installed at ${folder}`);
+  }
+  return folder;
+}
+
 function unpackTar(tar, fs, root) {
   const text = (from, length) => new TextDecoder().decode(tar.subarray(from, from + length)).replace(/\0.*$/s, "");
   let fileCount = 0;
@@ -102,16 +518,22 @@ function unpackTar(tar, fs, root) {
       throw new Error("the npm package contains an oversized or truncated file");
     }
     const archivePath = prefix ? `${prefix}/${name}` : name;
-    const path = archivePath.replace(/^[^/]+\//, "");
+    // "./" segments (some packers write "package/./dist/x.js") name the same file.
+    const path = archivePath.startsWith("/") ? archivePath : archivePath.split("/").filter((part) => part !== ".").slice(1).join("/");
     if (type === "0") {
       const parts = path.split("/");
-      if (!path || path.startsWith("/") || path.includes("\\") || parts.some((part) => !part || part === "." || part === "..")) {
+      if (!path || path.startsWith("/") || path.includes("\\") || parts.some((part) => !part || part === "..")) {
         throw new Error("the npm package contains an unsafe file path");
       }
       fileCount += 1;
       payloadBytes += size;
+      totalFiles += 1;
+      totalBytes += size;
       if (fileCount > MAX_FILES || payloadBytes > MAX_UNPACKED_BYTES) {
         throw new Error("the npm package contains too many files or bytes");
+      }
+      if (totalFiles > MAX_TOTAL_FILES || totalBytes > MAX_TOTAL_UNPACKED_BYTES) {
+        throw new Error("the MCP server's packages contain too many files or bytes in total");
       }
       const target = `${root}/${path}`;
       fs.mkdirSync(target.replace(/\/[^/]+$/, ""), { recursive: true });
@@ -136,11 +558,34 @@ async function unpackTarball(url, integrity, fs, root) {
   unpackTar(tar, fs, root);
 }
 
+// semver's CommonJS files, run from memory with relative requires only (it has no dependencies).
+async function loadSemver() {
+  const files = new Map();
+  const sink = { mkdirSync() {}, writeFileSync: (path, data) => files.set(path, new TextDecoder().decode(data)) };
+  await unpackTarball(SEMVER_TARBALL, SEMVER_INTEGRITY, sink, "");
+  const cache = new Map();
+  const load = (path) => {
+    if (cache.has(path)) return cache.get(path).exports;
+    const module = { exports: {} };
+    cache.set(path, module);
+    const require = (specifier) => {
+      if (!specifier.startsWith(".")) throw new Error(`semver requires ${specifier}`);
+      const base = new URL(specifier, `file://${path}`).pathname;
+      const found = [base, `${base}.js`, `${base}.json`, `${base}/index.js`].find((candidate) => files.has(candidate));
+      if (!found) throw new Error(`semver has no ${specifier} from ${path}`);
+      return found.endsWith(".json") ? JSON.parse(files.get(found)) : load(found);
+    };
+    new Function("exports", "require", "module", files.get(path))(module.exports, require, module);
+    return module.exports;
+  };
+  return load("/index.js");
+}
+
 async function start({ pkg, version, env, args }) {
   const envEntries = env && typeof env === "object" && !Array.isArray(env) ? Object.entries(env) : null;
   if (
     typeof pkg !== "string" ||
-    !/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(pkg) ||
+    !PACKAGE_NAME.test(pkg) ||
     typeof version !== "string" ||
     version.length === 0 ||
     version.length > 256 ||
@@ -163,43 +608,203 @@ async function start({ pkg, version, env, args }) {
   ]);
   await lexer.init;
 
-  const output = (kind) => Object.assign(new EventEmitter(), {
+  // stdio has the parts of Node's streams that libraries check for (loggers
+  // that take process.stderr as a stream, pipes into stdout).
+  const output = (kind, fd) => Object.assign(new EventEmitter(), {
+    fd,
     isTTY: false,
+    writable: true,
+    destroyed: false,
+    writableLength: 0,
+    writableHighWaterMark: 16384,
+    writableNeedDrain: false,
+    _writableState: { objectMode: false, length: 0, ended: false },
     write(chunk, encoding, callback) {
       self.postMessage({ type: kind, text: typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk) });
       (typeof encoding === "function" ? encoding : callback)?.();
       return true;
     },
+    _write(chunk, encoding, callback) { this.write(chunk, encoding, callback); },
+    end(chunk, encoding, callback) {
+      if (typeof chunk === "function") return chunk();
+      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+      (typeof encoding === "function" ? encoding : callback)?.();
+      return this;
+    },
+    cork() {},
+    uncork() {},
+    setDefaultEncoding() { return this; },
+    pipe(destination) { return destination; },
+    hasColors() { return false; },
+    getColorDepth() { return 1; },
   });
   const stdin = Object.assign(new EventEmitter(), {
+    fd: 0,
     isTTY: false,
+    readable: true,
+    destroyed: false,
+    _readableState: { objectMode: false, flowing: null, ended: false },
     resume() { return this; },
     pause() { return this; },
+    read() { return null; },
     setEncoding() { return this; },
+    setRawMode() { return this; },
+    ref() { return this; },
+    unref() { return this; },
+    pipe(destination) {
+      this.on("data", (chunk) => destination.write(chunk));
+      return destination;
+    },
+    _read() {},
   });
   // Every esm.sh polyfill shares this one process object, so patching it here
   // is what the server's StdioServerTransport reads.
-  for (const [name, value] of [["stdin", stdin], ["stdout", output("stdout")], ["stderr", output("stderr")]]) {
+  for (const [name, value] of [["stdin", stdin], ["stdout", output("stdout", 1)], ["stderr", output("stderr", 2)]]) {
     Object.defineProperty(proc, name, { value, configurable: true });
   }
   globalThis.process = proc;
+  // As in Node, console.error and console.warn write to stderr, which the page
+  // shows; console.log stays in the worker's console so stdout carries only
+  // the protocol.
+  const formatValue = (value) => {
+    if (typeof value === "string") return value;
+    if (value instanceof Error) return value.stack || String(value);
+    try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
+  };
+  const toStderr = (...values) => proc.stderr.write(`${values.map(formatValue).join(" ")}\n`);
+  globalThis.console = { ...globalThis.console, error: toStderr, warn: toStderr, trace: toStderr };
   globalThis.Buffer = Buffer;
   globalThis.global = globalThis;
+  // Browser builds (webpack UMD, `window.crypto`) assume a page; a worker has the same APIs on self.
+  globalThis.window = globalThis;
+  // Node's setImmediate: after pending I/O, ahead of timers. A message port gives the same order.
+  if (typeof globalThis.setImmediate !== "function") {
+    const immediates = new Map();
+    const due = [];
+    const channel = new MessageChannel();
+    let nextImmediate = 1;
+    channel.port1.onmessage = () => {
+      for (const immediate of due.splice(0)) if (immediates.delete(immediate.id)) immediate.run();
+    };
+    globalThis.setImmediate = (callback, ...args) => {
+      if (typeof callback !== "function") throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: "ERR_INVALID_ARG_TYPE" });
+      const immediate = { id: nextImmediate++, run: () => callback(...args), ref() { return this; }, unref() { return this; }, hasRef: () => true, [Symbol.toPrimitive]() { return this.id; } };
+      immediates.set(immediate.id, immediate);
+      due.push(immediate);
+      channel.port2.postMessage(null);
+      return immediate;
+    };
+    globalThis.clearImmediate = (immediate) => {
+      if (immediate != null) immediates.delete(typeof immediate === "object" ? immediate.id : Number(immediate));
+    };
+  }
   proc.env = { ...env };
+  // esm.sh's process reports no Node version and leaves some calls out. Its
+  // version and versions are getters, so they are redefined, not assigned.
+  // It also leaves platform and arch empty. The worker reports a current Node LTS on Linux,
+  // since servers check the version (Sentry's needs 22.15) and the platform.
+  const nodeVersion = proc.version || "v24.11.1";
+  const own = (name, value) => Object.defineProperty(proc, name, { value, configurable: true, enumerable: true, writable: true });
+  own("version", nodeVersion);
+  own("versions", { ...proc.versions, node: nodeVersion.replace(/^v/, "") });
+  if (!proc.platform) own("platform", "linux");
+  if (!proc.arch) own("arch", "x64");
+  if (!proc.execPath) own("execPath", "/usr/local/bin/node");
+  if (!proc.argv0) own("argv0", "node");
+  if (!proc.title) own("title", "node");
+  if (!proc.release?.name) own("release", { name: "node", lts: "Krypton" });
+  // process.report as on glibc Linux; detect-libc and similar read its header.
+  const report = () => ({ header: { reportVersion: 3, nodejsVersion: nodeVersion, glibcVersionRuntime: "2.39", glibcVersionCompiler: "2.28", osName: "Linux", platform: proc.platform, arch: proc.arch }, javascriptStack: {}, sharedObjects: [], libuv: [], environmentVariables: proc.env });
+  own("report", { compact: false, directory: "", filename: "", signal: "SIGUSR2", reportOnFatalError: false, reportOnSignal: false, reportOnUncaughtException: false, excludeNetwork: true, getReport: report, writeReport: () => "" });
   proc.exit = (code) => self.postMessage({ type: "exit", code });
+  proc.reallyExit = proc.exit;
+  proc.abort = () => proc.exit(134);
+  const startedAt = performance.now();
+  proc.cpuUsage = (previous) => {
+    const user = Math.round((performance.now() - startedAt) * 1000);
+    return previous ? { user: user - previous.user, system: 0 - previous.system } : { user, system: 0 };
+  };
+  proc.umask = () => 0o022;
+  proc.getActiveResourcesInfo = () => [];
+  proc.setSourceMapsEnabled = () => {};
+  proc.hasUncaughtExceptionCaptureCallback = () => false;
+  proc.setUncaughtExceptionCaptureCallback = () => {};
+  // process.loadEnvFile: a .env file on the in-memory disk, as Node parses it.
+  proc.loadEnvFile = (file = ".env") => {
+    const text = fs.readFileSync(path.resolve(proc.cwd(), String(file)), "utf8");
+    for (const line of text.split(/\r?\n/)) {
+      const match = /^\s*(?:export\s+)?([\w.-]+)\s*=\s*(.*?)\s*$/.exec(line);
+      if (!match || match[1] in proc.env) continue;
+      let value = match[2];
+      const quoted = /^(["'`])([\s\S]*)\1$/.exec(value);
+      value = quoted ? (quoted[1] === '"' ? quoted[2].replace(/\\n/g, "\n") : quoted[2]) : value.replace(/\s+#.*$/, "");
+      proc.env[match[1]] = value;
+    }
+  };
   // A server may do other work before it listens on stdin; hold its input until it does.
   const pending = [];
   const flush = () => {
     while (pending.length > 0 && stdin.listenerCount("data") > 0) stdin.emit("data", Buffer.from(pending.shift()));
   };
-  stdin.on("newListener", (event) => event === "data" && queueMicrotask(flush));
+  // A server is started once it reads stdin, even when its module never
+  // finishes (a top-level await that runs for the life of the server).
+  let started = false;
+  const markStarted = () => {
+    if (started) return;
+    started = true;
+    self.postMessage({ type: "started" });
+  };
+  stdin.on("newListener", (event) => {
+    if (event !== "data") return;
+    queueMicrotask(flush);
+    queueMicrotask(markStarted);
+  });
   self.writeStdin = (line) => {
     pending.push(line);
     flush();
   };
 
   const { fs } = memfs.default.memfs({ "/tmp/.keep": "" }, "/");
+  // memfs reads its stream classes through `this`, so a copy of fs (graceful-fs makes one) loses them.
+  // memfs file streams emit "open" but not Node's "ready" after it, which loggers await.
+  for (const Stream of new Set([fs.ReadStream, fs.WriteStream])) {
+    const emit = Stream?.prototype?.emit;
+    if (typeof emit !== "function") continue;
+    Stream.prototype.emit = function (event, ...args) {
+      const handled = emit.call(this, event, ...args);
+      if (event === "open") emit.call(this, "ready");
+      return handled;
+    };
+  }
+  for (const name of ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream"]) {
+    let value = fs[name];
+    Object.defineProperty(fs, name, { get: () => value, set: (next) => { value = next; }, enumerable: true, configurable: true });
+  }
   self.memoryDisk = fs;
+  // Writes to file descriptors 1 and 2 go to stdout and stderr, as in Node.
+  const stdio = (fd) => (fd === 1 ? proc.stdout : fd === 2 ? proc.stderr : undefined);
+  const chunkOf = (data, offset, length) => {
+    if (typeof data === "string") return data;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength);
+    const start = typeof offset === "number" ? offset : 0;
+    return bytes.subarray(start, typeof length === "number" ? start + length : undefined);
+  };
+  const sizeOf = (chunk) => (typeof chunk === "string" ? new TextEncoder().encode(chunk).length : chunk.length);
+  for (const [name, original] of [["writeSync", fs.writeSync], ["write", fs.write], ["fsyncSync", fs.fsyncSync], ["fsync", fs.fsync]]) {
+    fs[name] = function (fd, ...rest) {
+      const stream = stdio(fd);
+      if (!stream) return original.call(this, fd, ...rest);
+      const callback = typeof rest[rest.length - 1] === "function" ? rest.pop() : undefined;
+      if (name.startsWith("fsync")) {
+        if (callback) queueMicrotask(() => callback(null));
+        return undefined;
+      }
+      const chunk = chunkOf(rest[0], rest[1], rest[2]);
+      stream.write(chunk);
+      if (callback) queueMicrotask(() => callback(null, sizeOf(chunk), rest[0]));
+      return sizeOf(chunk);
+    };
+  }
   const root = `/node_modules/${pkg}`;
   const metadataUrl = `https://registry.npmjs.org/${encodeURIComponent(pkg)}/${encodeURIComponent(version)}`;
   let meta;
@@ -239,56 +844,715 @@ async function start({ pkg, version, env, args }) {
   if (!entryPath.startsWith(`${root}/`)) throw new Error(`${pkg} has an unsafe command path`);
   proc.argv = ["node", entryPath, ...args];
 
+  const processNames = [...new Set([...Object.keys(proc), "argv", "env", "platform", "version", "versions", "arch", "pid", "ppid",
+    "title", "execArgv", "execPath", "exitCode", "release", "features", "config", "cwd", "chdir", "exit", "nextTick", "hrtime",
+    "uptime", "memoryUsage", "cpuUsage", "emitWarning", "umask", "kill", "on", "once", "off", "emit", "addListener",
+    "removeListener", "removeAllListeners", "listeners", "stdin", "stdout", "stderr"])]
+    .filter((name) => IDENTIFIER.test(name) && name !== "default");
   const fsKeys = Object.keys(fs).filter((key) => /^[A-Za-z_$][\w$]*$/.test(key));
   const shims = {
     fs: blobUrl(`const fs = self.memoryDisk; export default fs;\n${fsKeys.map((k) => `export const ${k} = fs.${k};`).join("\n")}`),
     "fs/promises": blobUrl(`const p = self.memoryDisk.promises; export default p;\n${Object.keys(fs.promises).map((k) => `export const ${k} = p.${k};`).join("\n")}`),
-    // createRequire can read JSON off the disk, which is how packages find their own version.
-    module: blobUrl(`import path from "${ESM}/node/path.mjs";
-export function createRequire(from) {
-  const base = path.dirname(String(from).replace(/^file:\\/\\//, ""));
-  return (id) => {
-    const file = id.startsWith("/") ? id : path.join(base, id);
-    if (file.endsWith(".json")) return JSON.parse(self.memoryDisk.readFileSync(file, "utf8"));
-    throw new Error("require(" + id + ") of code is not supported in a browser");
+    // createRequire gives the host's CommonJS require, rooted at that file.
+    // Loader hooks and the compile cache have nothing to act on here, so they do nothing.
+    module: blobUrl(`export const createRequire = (from) => self.createRequire(from);
+export const builtinModules = ${JSON.stringify([...BUILTINS])};
+export const isBuiltin = (id) => builtinModules.includes(String(id).replace(/^node:/, ""));
+export const register = () => {};
+export const registerHooks = () => ({ deregister() {} });
+export const syncBuiltinESMExports = () => {};
+export const findSourceMap = () => undefined;
+export class SourceMap {}
+export const enableCompileCache = () => ({ status: 3 });
+export const getCompileCacheDir = () => undefined;
+export const flushCompileCache = () => {};
+export function Module() {}
+Object.assign(Module, { createRequire, builtinModules, isBuiltin, register, syncBuiltinESMExports, findSourceMap, SourceMap, _extensions: {}, _cache: {}, Module });
+export default Module;`),
+    // The shared process, with its properties as named exports too.
+    process: blobUrl(`const p = globalThis.process;
+export default p;
+${processNames.map((name) => `export const ${name} = typeof p.${name} === "function" ? Object.assign(p.${name}.bind(p), p.${name}) : p.${name};`).join("\n")}`),
+    diagnostics_channel: blobUrl(DIAGNOSTICS_CHANNEL_SHIM),
   };
-}
-export default { createRequire };`),
+  shims.net = blobUrl(NET_SHIM);
+  // Packages the browser provides itself, used instead of their npm copies.
+  const packageShims = { ws: blobUrl(WS_SHIM), undici: blobUrl(UNDICI_SHIM) };
+  const stubs = new Map();
+  // Some Node modules esm.sh polyfills only in part. The parts servers use
+  // come from the npm packages browser bundlers use for them (readable-stream,
+  // string_decoder, @noble/hashes, pako, @pkgjs/parseargs), installed from the
+  // registry like any dependency, on top of esm.sh's module.
+  const POLYFILL_RANGES = { "readable-stream": "^4.7.0", "string_decoder": "^1.3.0", "@noble/hashes": "^1.8.0", "pako": "^2.1.0", "@pkgjs/parseargs": "^0.11.0" };
+  const polyfillUrl = async (name, subpath = ".") => {
+    const owner = polyfillOwner ??= describe("node polyfills", "/node_modules/.polyfills", { dependencies: POLYFILL_RANGES }, "0.0.0", false);
+    const where = entryFile(use(await resolveDependency(owner, name)), subpath, false);
+    return where.url ?? load(where.file);
   };
-  const builtinUrl = (name) => shims[name] ?? (NO_BROWSER.has(name) ? unavailable(name) : `${ESM}/node/${name}.mjs`);
-
-  // Only the selected package is unpacked. JavaScript dependencies are loaded
-  // as browser ESM from esm.sh; native addons and incompatible Node APIs remain
-  // unsupported and fail when imported or called.
-  const dependencies =
-    manifest.dependencies && typeof manifest.dependencies === "object" && !Array.isArray(manifest.dependencies)
-      ? { ...manifest.dependencies }
-      : {};
-  if (Object.values(dependencies).some((version) => typeof version !== "string")) {
-    throw new Error(`${pkg} has invalid dependencies`);
-  }
-  const dependencyUrl = (specifier) => {
-    const parts = specifier.split("/");
-    const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
-    const range = dependencies[name] ? `@${encodeURIComponent(dependencies[name])}` : "";
-    return `${ESM}/${name}${range}${specifier.slice(name.length)}?target=es2022`;
+  let polyfillOwner;
+  const importValue = async (url) => {
+    const namespace = await import(url);
+    return namespace.default ?? namespace;
   };
-  const resolveFile = (from, specifier) => {
-    const base = path.resolve(path.dirname(from), specifier);
-    for (const candidate of [base, `${base}.js`, `${base}.mjs`, `${base}/index.js`]) {
-      try { if (fs.statSync(candidate).isFile()) return candidate; } catch {}
+  const esmModule = async (name) => {
+    const namespace = await import(`${ESM}/node/${name}.mjs`);
+    const value = { ...(namespace.default ?? {}) };
+    for (const key of Object.keys(namespace)) if (key !== "default" && !(key in value)) value[key] = namespace[key];
+    return { value, names: Object.keys(namespace) };
+  };
+  const toBytes = (data, encoding) => {
+    if (typeof data === "string") return Buffer.from(data, encoding ?? "utf8");
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    throw Object.assign(new TypeError("The data argument must be a string, Buffer, TypedArray or DataView"), { code: "ERR_INVALID_ARG_TYPE" });
+  };
+  const encodeOutput = (bytes, encoding) => {
+    const buffer = Buffer.from(bytes);
+    return encoding && encoding !== "buffer" ? buffer.toString(encoding) : buffer;
+  };
+  const later = (callback, run) => setTimeout(() => {
+    let result;
+    try { result = run(); } catch (error) { return callback(error); }
+    callback(null, result);
+  }, 0);
+  const overlays = {
+    // esm.sh's EventEmitter is a class, which old code can't call as EventEmitter.call(this).
+    async events() {
+      const namespace = await import(`${ESM}/node/events.mjs`);
+      const Base = namespace.EventEmitter;
+      const kCapture = Symbol.for("kCapture");
+      const kShapeMode = Symbol.for("shapeMode");
+      function EventEmitter(options) {
+        EventEmitter.init.call(this, options);
+      }
+      Object.setPrototypeOf(EventEmitter, Base);
+      EventEmitter.prototype = Base.prototype;
+      // As in Node, on and off are the same functions as addListener and
+      // removeListener, so a subclass that aliases one to the other doesn't loop.
+      Base.prototype.on = Base.prototype.addListener;
+      Base.prototype.off = Base.prototype.removeListener;
+      EventEmitter.init = function (options) {
+        if (this._events === undefined || this._events === Object.getPrototypeOf(this)._events) {
+          this._events = { __proto__: null };
+          this._eventsCount = 0;
+          this[kShapeMode] = false;
+        } else this[kShapeMode] = true;
+        this._maxListeners = this._maxListeners || undefined;
+        this[kCapture] = options?.captureRejections ? !!options.captureRejections : !!Base.prototype[kCapture];
+      };
+      let defaultMaxListeners = namespace.defaultMaxListeners ?? 10;
+      Object.defineProperties(EventEmitter, {
+        EventEmitter: { value: EventEmitter, writable: true, configurable: true },
+        defaultMaxListeners: { get: () => defaultMaxListeners, set: (next) => { defaultMaxListeners = next; }, enumerable: true, configurable: true },
+      });
+      const names = Object.keys(namespace).filter((name) => name !== "default");
+      for (const name of names) if (!["EventEmitter", "init", "defaultMaxListeners"].includes(name) && !Object.hasOwn(EventEmitter, name)) {
+        Object.defineProperty(EventEmitter, name, { value: namespace[name], writable: true, configurable: true });
+      }
+      return { value: EventEmitter, names };
+    },
+    // esm.sh's os answers "" for the machine's arch, release and name.
+    async os() {
+      const base = await esmModule("os");
+      Object.assign(base.value, {
+        arch: () => globalThis.process?.arch || "x64",
+        machine: () => "x86_64",
+        release: () => "6.8.0",
+        hostname: () => "localhost",
+        version: () => "#1 SMP",
+      });
+      return base;
+    },
+    async stream() {
+      const readable = await importValue(await polyfillUrl("readable-stream"));
+      const value = readable.Stream;
+      value.Stream = value;
+      return { value, names: STREAM_NAMES };
+    },
+    async "stream/promises"() {
+      const { value } = await overlay("stream");
+      return { value: value.promises, names: ["pipeline", "finished"] };
+    },
+    async _stream_readable() { return { value: (await overlay("stream")).value.Readable, names: [] }; },
+    async _stream_writable() { return { value: (await overlay("stream")).value.Writable, names: [] }; },
+    async _stream_duplex() { return { value: (await overlay("stream")).value.Duplex, names: [] }; },
+    async _stream_transform() { return { value: (await overlay("stream")).value.Transform, names: [] }; },
+    async _stream_passthrough() { return { value: (await overlay("stream")).value.PassThrough, names: [] }; },
+    async string_decoder() {
+      return { value: await importValue(await polyfillUrl("string_decoder")), names: ["StringDecoder"] };
+    },
+    async util() {
+      const [base, parseArgs] = await Promise.all([esmModule("util"), polyfillUrl("@pkgjs/parseargs").then(importValue)]);
+      const stripVTControlCharacters = (text) => String(text).replace(ANSI_ESCAPES, "");
+      Object.assign(base.value, {
+        parseArgs: parseArgs.parseArgs,
+        callbackify: (fn) => function (...args) {
+          const callback = args.pop();
+          fn.apply(this, args).then((value) => queueMicrotask(() => callback(null, value)), (error) => queueMicrotask(() => callback(error || Object.assign(new Error("Promise was rejected with a falsy value"), { reason: error }))));
+        },
+        stripVTControlCharacters,
+        // As in Node, debug logs print only for the sections NODE_DEBUG names.
+        debuglog: (section) => {
+          const names = String(globalThis.process?.env?.NODE_DEBUG ?? "").toUpperCase().split(/[\s,]+/).filter(Boolean);
+          const tag = String(section).toUpperCase();
+          const enabled = names.some((name) => name === tag || (name.includes("*") && new RegExp(`^${name.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(tag)));
+          const log = enabled ? (...args) => console.error(`${tag} ${globalThis.process?.pid ?? 0}:`, base.value.format(...args)) : () => {};
+          log.enabled = enabled;
+          return log;
+        },
+        // stdout is no terminal, so Node leaves the text unstyled.
+        styleText: (format, text) => String(text),
+        _extend: (target, source) => Object.assign(target, source),
+        toUSVString: (text) => (String.prototype.toWellFormed ? String(text).toWellFormed() : String(text)),
+        aborted: (signal) => new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }))),
+      });
+      base.value.debug = base.value.debuglog;
+      return { value: base.value, names: [...new Set([...base.names, "parseArgs", "callbackify", "stripVTControlCharacters", "debuglog", "debug", "styleText", "_extend", "toUSVString", "aborted"])] };
+    },
+    async crypto() {
+      const [base, { value: stream }, sha2, legacy, sha3, hmac, pbkdf2, scrypt, hkdf] = await Promise.all([
+        esmModule("crypto"),
+        overlay("stream"),
+        ...["./sha2", "./legacy", "./sha3", "./hmac", "./pbkdf2", "./scrypt", "./hkdf"].map(async (subpath) => import(await polyfillUrl("@noble/hashes", subpath))),
+      ]);
+      const HASHES = {
+        md5: legacy.md5, sha1: legacy.sha1, ripemd160: legacy.ripemd160, rmd160: legacy.ripemd160,
+        sha224: sha2.sha224, sha256: sha2.sha256, sha384: sha2.sha384, sha512: sha2.sha512,
+        "sha512-224": sha2.sha512_224, "sha512-256": sha2.sha512_256,
+        "sha3-224": sha3.sha3_224, "sha3-256": sha3.sha3_256, "sha3-384": sha3.sha3_384, "sha3-512": sha3.sha3_512,
+      };
+      const hasher = (algorithm) => {
+        const name = String(algorithm).toLowerCase().replace(/^rsa-/, "").replace(/^sha-(1|224|256|384|512)$/, "sha$1").replace(/^sha2-/, "sha");
+        if (!HASHES[name]) throw Object.assign(new Error(`Digest method not supported: ${algorithm}`), { code: "ERR_CRYPTO_INVALID_DIGEST" });
+        return HASHES[name];
+      };
+      // A Hash or Hmac is a stream too: what is written to it is hashed, and its digest is read out.
+      class Hash extends stream.Transform {
+        constructor(state) {
+          super();
+          this._state = state;
+        }
+        update(data, encoding) { this._state.update(toBytes(data, encoding)); return this; }
+        digest(encoding) { return encodeOutput(this._state.digest(), encoding); }
+        copy() { return new this.constructor(this._state.clone()); }
+        _transform(chunk, encoding, callback) { this._state.update(toBytes(chunk, encoding)); callback(); }
+        _flush(callback) { this.push(Buffer.from(this._state.digest())); callback(); }
+      }
+      class Hmac extends Hash {}
+      const keyBytes = (key) => toBytes(key && typeof key === "object" && typeof key.export === "function" ? key.export() : key);
+      const createHash = (algorithm) => new Hash(hasher(algorithm).create());
+      const createHmac = (algorithm, key) => new Hmac(hmac.hmac.create(hasher(algorithm), keyBytes(key)));
+      const pbkdf2Sync = (password, salt, iterations, keylen, digest) => Buffer.from(pbkdf2.pbkdf2(hasher(digest), toBytes(password), toBytes(salt), { c: iterations, dkLen: keylen }));
+      const scryptOptions = (options = {}) => ({ N: options.N ?? options.cost ?? 16384, r: options.r ?? options.blockSize ?? 8, p: options.p ?? options.parallelization ?? 1, maxmem: options.maxmem ?? 32 * 1024 * 1024 * 4 });
+      const scryptSync = (password, salt, keylen, options) => Buffer.from(scrypt.scrypt(toBytes(password), toBytes(salt), { ...scryptOptions(options), dkLen: keylen }));
+      const hkdfSync = (digest, ikm, salt, info, keylen) => hkdf.hkdf(hasher(digest), keyBytes(ikm), toBytes(salt), toBytes(info), keylen).slice().buffer;
+      const randomFillSync = (buffer, offset = 0, size) => {
+        const view = toBytes(buffer);
+        const end = size === undefined ? view.length : offset + size;
+        for (let start = offset; start < end; start += 65536) crypto.getRandomValues(view.subarray(start, Math.min(end, start + 65536)));
+        return buffer;
+      };
+      const randomInt = (min, max, callback) => {
+        if (typeof max !== "number") [min, max, callback] = [0, min, max];
+        const range = max - min;
+        const limit = 2 ** 48 - (2 ** 48 % range);
+        let value;
+        do value = Number(Buffer.from(randomFillSync(new Uint8Array(6))).readUIntBE(0, 6)); while (value >= limit);
+        const result = min + (value % range);
+        if (typeof callback === "function") return void setTimeout(() => callback(null, result), 0);
+        return result;
+      };
+      Object.assign(base.value, {
+        Hash, Hmac, createHash, createHmac, pbkdf2Sync, scryptSync, hkdfSync, randomFillSync, randomInt,
+        hash: (algorithm, data, outputEncoding = "hex") => createHash(algorithm).update(data).digest(outputEncoding),
+        getHashes: () => Object.keys(HASHES),
+        getCiphers: () => [],
+        timingSafeEqual: (a, b) => {
+          const left = toBytes(a);
+          const right = toBytes(b);
+          if (left.length !== right.length) throw Object.assign(new RangeError("Input buffers must have the same byte length"), { code: "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH" });
+          let difference = 0;
+          for (let i = 0; i < left.length; i++) difference |= left[i] ^ right[i];
+          return difference === 0;
+        },
+        pbkdf2: (password, salt, iterations, keylen, digest, callback) => later(callback, () => pbkdf2Sync(password, salt, iterations, keylen, digest)),
+        scrypt: (password, salt, keylen, options, callback) => {
+          if (typeof options === "function") [options, callback] = [undefined, options];
+          later(callback, () => scryptSync(password, salt, keylen, options));
+        },
+        hkdf: (digest, ikm, salt, info, keylen, callback) => later(callback, () => hkdfSync(digest, ikm, salt, info, keylen)),
+        randomFill: (buffer, offset, size, callback) => {
+          if (typeof offset === "function") [offset, size, callback] = [0, undefined, offset];
+          else if (typeof size === "function") [size, callback] = [undefined, size];
+          later(callback, () => randomFillSync(buffer, offset, size));
+        },
+      });
+      return { value: base.value, names: [...new Set([...base.names, ...Object.keys(base.value)])] };
+    },
+    async zlib() {
+      const [base, { value: stream }, pako] = await Promise.all([esmModule("zlib"), overlay("stream"), polyfillUrl("pako").then((url) => import(url))]);
+      const options = (given = {}) => Object.fromEntries(["level", "windowBits", "memLevel", "strategy", "dictionary", "chunkSize"]
+        .filter((key) => given[key] !== undefined).map((key) => [key === "chunkSize" ? "chunkSize" : key, given[key]]));
+      const zlibError = (error) => Object.assign(new Error(typeof error === "string" ? error : error?.message ?? String(error)), { code: "Z_DATA_ERROR", errno: -3 });
+      const modes = {
+        deflate: [pako.deflate, () => ({})],
+        inflate: [pako.inflate, () => ({})],
+        deflateRaw: [pako.deflateRaw, () => ({ raw: true })],
+        inflateRaw: [pako.inflateRaw, () => ({ raw: true })],
+        gzip: [pako.gzip, () => ({ gzip: true })],
+        gunzip: [pako.ungzip, () => ({})],
+        unzip: [pako.inflate, () => ({})],
+      };
+      const value = base.value;
+      for (const [name, [run]] of Object.entries(modes)) {
+        const sync = (data, given) => {
+          try { return Buffer.from(run(toBytes(data), options(given))); } catch (error) { throw zlibError(error); }
+        };
+        value[`${name}Sync`] = sync;
+        value[name] = (data, given, callback) => {
+          if (typeof given === "function") [given, callback] = [undefined, given];
+          later(callback, () => sync(data, given));
+        };
+      }
+      // A zlib stream: pako's streaming engine inside a Transform.
+      const engineStream = (Engine, extra) => class extends stream.Transform {
+        constructor(given) {
+          super();
+          this._engine = new Engine({ ...options(given), ...extra });
+          this._engine.onData = (chunk) => this.push(Buffer.from(chunk));
+        }
+        _run(chunk, end, callback) {
+          try {
+            this._engine.push(chunk, end);
+            if (this._engine.err) throw this._engine.msg;
+          } catch (error) {
+            return callback(zlibError(error));
+          }
+          callback();
+        }
+        _transform(chunk, encoding, callback) { this._run(toBytes(chunk, encoding), false, callback); }
+        _flush(callback) { this._run(new Uint8Array(0), true, callback); }
+      };
+      const classes = {
+        Deflate: engineStream(pako.Deflate, {}),
+        Inflate: engineStream(pako.Inflate, {}),
+        DeflateRaw: engineStream(pako.Deflate, { raw: true }),
+        InflateRaw: engineStream(pako.Inflate, { raw: true }),
+        Gzip: engineStream(pako.Deflate, { gzip: true }),
+        Gunzip: engineStream(pako.Inflate, {}),
+        Unzip: engineStream(pako.Inflate, {}),
+      };
+      for (const [name, Class] of Object.entries(classes)) {
+        value[name] = Class;
+        value[`create${name}`] = (given) => new Class(given);
+      }
+      const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        return c >>> 0;
+      });
+      value.crc32 = (data, start = 0) => {
+        let crc = ~start >>> 0;
+        for (const byte of toBytes(data)) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+        return ~crc >>> 0;
+      };
+      return { value, names: [...new Set([...base.names, ...Object.keys(value)])] };
+    },
+  };
+  const overlayLoads = new Map();
+  const overlay = (name) => {
+    if (!overlayLoads.has(name)) overlayLoads.set(name, overlays[name]());
+    return overlayLoads.get(name);
+  };
+  // An ES module of an overlay: its value as the default export, and its names as named exports.
+  self.nodeModules = new Map();
+  const overlayUrls = new Map();
+  const overlayUrl = (name) => {
+    if (!overlayUrls.has(name)) {
+      overlayUrls.set(name, overlay(name).then(({ value, names }) => {
+        self.nodeModules.set(name, value);
+        const key = JSON.stringify(name);
+        return blobUrl(`const d = self.nodeModules.get(${key});
+export default d;
+${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
+      }));
     }
-    throw new Error(`cannot resolve ${specifier} from ${from}`);
+    return overlayUrls.get(name);
   };
 
-  // The package's own files load from the disk, each with its real file URL.
+  // A builtin's module URL, or a promise of it for an overlay.
+  const builtinUrl = (name, statement = "") => {
+    if (shims[name]) return shims[name];
+    if (Object.hasOwn(overlays, name)) return overlayUrl(name);
+    if (!NO_BROWSER.has(name) && !MORE_BUILTINS.has(name)) return `${ESM}/node/${name}.mjs`;
+    const names = importedNames(statement);
+    const key = `${name}:${names.join(",")}`;
+    if (!stubs.has(key)) stubs.set(key, NO_BROWSER.has(name) ? unavailable(name, names) : maybeAvailable(name, names));
+    return stubs.get(key);
+  };
+
+  // Every package comes from the npm registry, as npx installs it: each
+  // dependency at the newest version its owner's range allows, shared with
+  // any owner whose range that version satisfies. The server's own package and
+  // the MCP SDK v2 packages resolve with Node conditions, so the server gets
+  // its Node build and stdio. Every other package prefers its Web Worker or
+  // browser build, as a bundler would, because its Node build needs sockets
+  // and processes a browser tab doesn't have. Native addons and Node APIs no
+  // browser can back fail when imported or called.
+  const dependencyMap = (owner, field) => {
+    const map = owner[field];
+    if (map === undefined || map === null) return {};
+    if (typeof map !== "object" || Array.isArray(map) || Object.values(map).some((range) => typeof range !== "string")) {
+      throw new Error(`${owner.name || pkg} has invalid ${field}`);
+    }
+    return map;
+  };
+  const browserMap = (owner) => {
+    const field = owner.browser;
+    if (field && typeof field === "object" && !Array.isArray(field)) return field;
+    return {};
+  };
+  const describe = (name, dir, owner, version, node) => ({
+    name,
+    dir,
+    version,
+    node,
+    manifest: owner,
+    dependencies: dependencyMap(owner, "dependencies"),
+    optional: dependencyMap(owner, "optionalDependencies"),
+    peers: dependencyMap(owner, "peerDependencies"),
+    browser: node ? {} : browserMap(owner),
+    used: false,
+  });
+  const rootPackage = describe(pkg, root, manifest, manifest.version, true);
+  const installed = [rootPackage];
+  const versionsOf = new Map([[pkg, [rootPackage]]]);
+  const byKey = new Map([[`${pkg}=${pkg}@${manifest.version}`, Promise.resolve(rootPackage)]]);
+  const ownerOf = (file) => {
+    let best;
+    for (const entry of installed) if (file.startsWith(`${entry.dir}/`) && entry.dir.length > (best?.dir.length ?? -1)) best = entry;
+    return best ?? rootPackage;
+  };
+  let semver;
+  const packuments = new Map();
+  const packumentOf = (name) => {
+    if (!packuments.has(name)) {
+      if (packuments.size >= MAX_PACKUMENTS) return Promise.reject(new Error(`more than ${MAX_PACKUMENTS} npm metadata lookups`));
+      packuments.set(name, (async () => {
+        if (!PACKAGE_NAME.test(name)) throw new Error(`${name} is not a valid npm package name`);
+        const url = `https://registry.npmjs.org/${name.replace("/", "%2f")}`;
+        try {
+          const response = await fetch(url, { headers: { accept: "application/vnd.npm.install-v1+json" } });
+          if (!response.ok) throw new Error(`status ${response.status}`);
+          const bytes = await readBounded(response.body, MAX_PACKUMENT_BYTES, `the ${name} metadata`);
+          totalPackumentBytes += bytes.byteLength;
+          if (totalPackumentBytes > MAX_TOTAL_PACKUMENT_BYTES) throw new Error(`the MCP server's npm metadata exceeds ${MAX_TOTAL_PACKUMENT_BYTES} bytes in total`);
+          const full = JSON.parse(new TextDecoder().decode(bytes));
+          // Only what picking and downloading a version reads is kept for later lookups.
+          const versions = Object.create(null);
+          for (const [version, manifest] of Object.entries(full?.versions || {})) {
+            versions[version] = { version: manifest?.version, dist: { tarball: manifest?.dist?.tarball, integrity: manifest?.dist?.integrity } };
+          }
+          return { name: full?.name, "dist-tags": full?.["dist-tags"], versions };
+        } catch (error) {
+          throw new Error(`${name} metadata failed: ${error?.message || error}`);
+        }
+      })());
+    }
+    return packuments.get(name);
+  };
+  // "npm:real@range" installs another package under this name.
+  const parseSpec = (name, spec) => {
+    const alias = /^npm:((?:@[^/@]+\/)?[^/@]+)(?:@(.*))?$/.exec(spec);
+    if (alias) return { real: alias[1], range: alias[2] || "latest" };
+    if (/^[a-z+]+:|[/\\]/.test(spec)) throw new Error(`${name}@${spec} is not an npm version`);
+    return { real: name, range: spec };
+  };
+  const installVersion = (name, real, picked) => {
+    // Each alias name gets its own install, even when two aliases name the same package.
+    const key = `${name}=${real}@${picked.version}`;
+    if (!byKey.has(key)) {
+      if (byKey.size >= MAX_PACKAGES) return Promise.reject(new Error(`${pkg} needs more than ${MAX_PACKAGES} npm packages`));
+      byKey.set(key, (async () => {
+        if (!picked.dist || typeof picked.dist.tarball !== "string" || !picked.dist.tarball.startsWith("https://")) {
+          throw new Error(`${real}@${picked.version} returned an invalid tarball URL`);
+        }
+        // The first version of a name sits where Node finds it from anywhere;
+        // others sit in a folder of their own.
+        const hoisted = !versionsOf.has(name) && !fs.existsSync(`/node_modules/${name}`);
+        const dir = installFolder(name, real, picked.version, hoisted);
+        if (hoisted) versionsOf.set(name, []);
+        await unpackTarball(picked.dist.tarball, picked.dist.integrity, fs, dir);
+        let own;
+        try {
+          own = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8"));
+        } catch {
+          throw new Error(`${real} has no valid package.json`);
+        }
+        if (!own || typeof own !== "object" || Array.isArray(own)) throw new Error(`${real} has no valid package.json`);
+        const entry = describe(name, dir, own, picked.version, isNodeResolved(real));
+        installed.push(entry);
+        if (!versionsOf.has(name)) versionsOf.set(name, []);
+        versionsOf.get(name).push(entry);
+        return entry;
+      })());
+    }
+    return byKey.get(key);
+  };
+  // What `name` is from `owner`: the version its own range picks, or, for a
+  // name it doesn't declare, the copy Node would find already installed.
+  const rangeOf = (owner, name) => declaredRange(owner, name) ??
+    (owner === rootPackage ? undefined : rootPackage.optional[name] ?? rootPackage.dependencies[name]);
+  const resolvedFor = new Map();
+  const resolveSync = (owner, name) => resolvedFor.get(`${owner.dir}\0${name}`)?.entry;
+  const resolveDependency = (owner, name) => {
+    const key = `${owner.dir}\0${name}`;
+    if (!resolvedFor.has(key)) {
+      const promise = (async () => {
+        // A package importing its own name gets itself, as in Node.
+        if (owner.manifest?.name === name) return owner;
+        const spec = rangeOf(owner, name);
+        if (spec === undefined) {
+          // Node finds a package it doesn't declare when npm hoisted it for another one
+          // (sdk-node uses otlp-exporter-base, which only its exporters declare). So the
+          // copy a package declaring it would get is used, once the installs so far settle.
+          for (let round = 0; round < 4; round += 1) {
+            const existing = versionsOf.get(name)?.[0];
+            if (existing) return existing;
+            const declarer = installed.find((entry) => entry !== owner && declaredRange(entry, name) !== undefined);
+            if (declarer) return resolveDependency(declarer, name);
+            const pending = byKey.size;
+            await Promise.allSettled([...byKey.values()]);
+            if (round > 0 && byKey.size === pending) break;
+          }
+          throw Object.assign(new Error(`Cannot find package '${name}' imported from ${owner.dir}`), { code: "MODULE_NOT_FOUND" });
+        }
+        // A dependency's name becomes its folder, so only real npm names install.
+        if (!PACKAGE_NAME.test(name)) throw new Error(`${owner.manifest?.name ?? owner.dir} depends on ${name}, which is not a valid npm package name`);
+        const { real, range } = parseSpec(name, spec);
+        if (!PACKAGE_NAME.test(real)) throw new Error(`${name}@${spec} names ${real}, which is not a valid npm package name`);
+        semver ??= loadSemver();
+        const wanted = range === "" || range === "*" ? "latest" : range;
+        const ranges = await semver;
+        for (const entry of versionsOf.get(name) ?? []) {
+          if (entry.manifest.name === real && ranges.validRange(wanted) && ranges.satisfies(entry.version, wanted)) return entry;
+        }
+        return installVersion(name, real, pickVersion(await packumentOf(real), range, ranges));
+      })();
+      const record = { promise };
+      promise.then((entry) => { record.entry = entry; }, () => {});
+      resolvedFor.set(key, record);
+    }
+    return resolvedFor.get(key).promise;
+  };
+  // Once a package is used, its own dependencies start to download, so a
+  // server's packages arrive one level at a time rather than one at a time.
+  const use = (entry) => {
+    if (entry.used) return entry;
+    entry.used = true;
+    for (const name of Object.keys(entry.dependencies)) {
+      // A prefetch failure is raised again, with context, when the package is imported.
+      if (!packageShims[name]) resolveDependency(entry, name).catch((error) => console.debug(`prefetch of ${name} failed`, error));
+    }
+    return entry;
+  };
+  use(rootPackage);
+  const EMPTY_MODULE = blobUrl("export default {};");
+  // The package.json "browser" field: a file or a package swapped for another, or for nothing.
+  const browserSwap = (entry, key) => {
+    if (entry.node || !Object.hasOwn(entry.browser, key)) return undefined;
+    return entry.browser[key];
+  };
+  const swapFile = (entry, file) => {
+    if (entry.node || !file.startsWith(`${entry.dir}/`)) return { file };
+    const relative = `./${file.slice(entry.dir.length + 1)}`;
+    for (const key of [relative, relative.replace(/\.(c|m)?js$/, ""), relative.replace(/\/index\.(c|m)?js$/, "")]) {
+      const swapped = browserSwap(entry, key);
+      // A file left out of the browser build loads as is, because the host keeps the
+      // Node built-ins it pairs with: iconv-lite leaves out ./lib/streams and "stream",
+      // then calls require("./streams")(stream) once "stream" has a Transform.
+      if (swapped === false) return { file };
+      if (typeof swapped === "string") return { file: packageFile(entry, swapped) };
+    }
+    return { file };
+  };
+  // The file a package gives for `subpath`, for an import or a require.
+  const entryFile = (entry, subpath, required) => {
+    const conditions = entry.node ? (required ? REQUIRE_CONDITIONS : NODE_CONDITIONS) : (required ? BROWSER_REQUIRE_CONDITIONS : BROWSER_CONDITIONS);
+    const m = entry.manifest;
+    let relative;
+    if ((m.exports === undefined || m.exports === null) && subpath === "." && !entry.node) {
+      const main = typeof m.browser === "string" ? m.browser : (!required && typeof m.module === "string" ? m.module : m.main);
+      relative = typeof main === "string" ? `./${main.replace(/^\.\//, "")}` : "./index.js";
+    } else {
+      try {
+        relative = resolveExports(m, subpath, conditions);
+      } catch (error) {
+        if (!required) throw error;
+        relative = resolveExports(m, subpath, entry.node ? NODE_CONDITIONS : BROWSER_CONDITIONS);
+      }
+    }
+    const file = packageFile(entry, relative);
+    const found = isFile(file) ? file : resolveFile(`${entry.dir}/package.json`, `./${relative.replace(/^\.\//, "")}`, true);
+    return swapFile(entry, found);
+  };
+  const isFile = (file) => {
+    try { return fs.statSync(file).isFile(); } catch { return false; }
+  };
+  // A relative import, or a require() with Node's CommonJS extensions and folder "main".
+  const resolveFile = (from, specifier, commonJs = false) => {
+    const base = path.resolve(path.dirname(from), specifier);
+    const extensions = commonJs ? ["", ".js", ".cjs", ".json", ".mjs"] : ["", ".js", ".mjs", ".cjs", ".json"];
+    for (const extension of extensions) if (isFile(base + extension)) return base + extension;
+    if (commonJs) {
+      try {
+        const main = JSON.parse(fs.readFileSync(`${base}/package.json`, "utf8")).main;
+        if (typeof main === "string") {
+          const target = path.resolve(base, main);
+          for (const candidate of [target, `${target}.js`, `${target}.cjs`, `${target}.json`, `${target}/index.js`]) if (isFile(candidate)) return candidate;
+        }
+      } catch (error) {
+        // An unreadable package.json falls back to index files, as Node does.
+        console.debug(`unreadable ${base}/package.json`, error);
+      }
+    }
+    for (const index of ["index.js", "index.cjs", "index.mjs", "index.json"]) if (isFile(`${base}/${index}`)) return `${base}/${index}`;
+    throw Object.assign(new Error(`Cannot find module '${specifier}' from ${from}`), { code: "MODULE_NOT_FOUND" });
+  };
+  const packageFile = (entry, relative) => {
+    const file = path.resolve(entry.dir, relative);
+    if (!file.startsWith(`${entry.dir}/`)) throw new Error(`${entry.name} has an unsafe export path`);
+    return file;
+  };
+
+  // A bare specifier from `owner`: a builtin, a swap from its "browser" field, or a package.
+  const bareTarget = (owner, specifier) => {
+    const { name, subpath } = splitSpecifier(specifier);
+    for (const key of [specifier, name]) {
+      const swapped = browserSwap(owner, key);
+      // A package that leaves a Node module out of its browser build gets it
+      // anyway: the worker runs its Node code, which may still use it.
+      if (swapped === false && !BUILTINS.has(key.replace(/^node:/, ""))) return { url: EMPTY_MODULE };
+      if (typeof swapped === "string" && swapped !== specifier) return { swap: swapped };
+    }
+    const bare = specifier.replace(/^node:/, "");
+    if (BUILTINS.has(bare) || specifier.startsWith("node:")) return { builtin: bare };
+    if (packageShims[name] && subpath === ".") return { url: packageShims[name] };
+    return { name, subpath };
+  };
+  // Where a specifier points from a file: a file on the disk, or a URL.
+  const locate = async (from, specifier, statement = "") => {
+    // import(pathToFileURL(file).href) names a file on the disk.
+    if (specifier.startsWith("file://")) specifier = decodeURIComponent(new URL(specifier).pathname);
+    const owner = ownerOf(from);
+    if (specifier.startsWith("#")) {
+      const mapped = resolveImports(owner.manifest, specifier, owner.node ? NODE_CONDITIONS : BROWSER_CONDITIONS);
+      if (mapped.startsWith("./")) return swapFile(owner, packageFile(owner, mapped));
+      specifier = mapped;
+    }
+    if (specifier.startsWith(".") || specifier.startsWith("/")) return swapFile(owner, resolveFile(from, specifier));
+    const target = bareTarget(owner, specifier);
+    if (target.swap) return target.swap.startsWith(".") ? swapFile(owner, packageFile(owner, target.swap)) : locate(from, target.swap, statement);
+    if (target.builtin) return { url: await builtinUrl(target.builtin, statement) };
+    if (target.url) return target;
+    const dependency = use(await resolveDependency(owner, target.name));
+    const found = entryFile(dependency, target.subpath, false);
+    return dependency.node ? found : nodeBuildFor(dependency, target.subpath, found, importedNames(statement));
+  };
+  // A package's browser build can leave out Node-only exports (pino's destination,
+  // unicorn-magic's toPath, mqtt's connect). When an import names one that the
+  // browser file lacks, the package's Node build is used instead.
+  const mentions = (file, name) => {
+    try { return new RegExp(`(^|[^\\w$])${name.replace(/\$/g, "\\$")}($|[^\\w$])`).test(fs.readFileSync(file, "utf8")); } catch { return false; }
+  };
+  // The names an ES module file doesn't export, read exactly unless it re-exports
+  // everything from elsewhere; for other files, the names its text never mentions.
+  const lacks = (file, names) => {
+    try {
+      if (!isCommonJs(file)) {
+        const code = readModule(file);
+        const [imports, exports] = lexer.parse(code);
+        if (!imports.some((entry) => entry.d === -1 && /^export\s*\*/.test(code.slice(entry.ss, entry.se)))) {
+          const exported = new Set(exports.map((entry) => entry.n));
+          return names.filter((name) => !exported.has(name));
+        }
+      }
+    } catch (error) {
+      // A file the lexer can't parse falls back to the textual check below.
+      console.debug(`could not read the exports of ${file}`, error);
+    }
+    return names.filter((name) => !mentions(file, name));
+  };
+  const nodeBuildFor = (dependency, subpath, found, names) => {
+    if (!found.file || !names.length) return found;
+    const missing = lacks(found.file, names);
+    if (!missing.length) return found;
+    let nodeFound;
+    try { nodeFound = entryFile({ ...dependency, node: true }, subpath, false); } catch { return found; }
+    // The Node build is what Node itself would load, so it is used even when its exports can't be read ahead.
+    return nodeFound.file ? nodeFound : found;
+  };
+  // A dynamic import of anything but a builtin resolves when it runs.
+  const onDisk = (specifier) => {
+    if (/^[./#]/.test(specifier) || specifier.startsWith("file:")) return true;
+    if (specifier.startsWith("node:") || BUILTINS.has(specifier)) return false;
+    const { name, subpath } = splitSpecifier(specifier);
+    return !(packageShims[name] && subpath === ".");
+  };
+
+  // A blob URL exists only once its code does, so an import cycle cannot name
+  // the module it returns to. The back edge imports a stand-in instead: one
+  // variable per export of that module, filled in from its namespace once it
+  // has run. A dynamic import of a file on the disk is resolved when it runs.
+  const readModule = (file) => {
+    const code = fs.readFileSync(file, "utf8");
+    return code.startsWith("#!") ? `//${code}` : code;
+  };
+  const standIns = new Map();
+  self.fillStandIn = new Map();
+  // Export names of a file on the disk, with the names `export * from` brings in.
+  const exportNames = async (file, seen = new Set()) => {
+    if (seen.has(file)) return [];
+    seen.add(file);
+    const code = readModule(file);
+    const [imports, exports] = lexer.parse(code);
+    const names = exports.map((entry) => entry.n);
+    for (const entry of imports) {
+      if (entry.d !== -1 || entry.n === undefined || !/^export\s*\*\s*from/.test(code.slice(entry.ss, entry.se))) continue;
+      try {
+        const where = await locate(file, entry.n, code.slice(entry.ss, entry.se));
+        if (where.file && !isCommonJs(where.file)) names.push(...(await exportNames(where.file, seen)).filter((name) => name !== "default"));
+      } catch (error) {
+        console.warn(`fx-mcp-host: could not list the exports of ${entry.n} for ${file}: ${error?.message ?? error}`);
+      }
+    }
+    return names;
+  };
+  const standIn = (file) => {
+    if (!standIns.has(file)) {
+      standIns.set(file, exportNames(file).then((all) => {
+        const names = [...new Set(all)]
+          .filter((name) => name === "default" || /^[A-Za-z_$][\w$]*$/.test(name));
+        const key = JSON.stringify(file);
+        return blobUrl(`let ${["_", ...names.map((_, i) => `_${i}`)].join(", ")};
+export { ${names.map((name, i) => `_${i} as ${name}`).join(", ")} };
+self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stringify(name)} in ns) _${i} = ns[${JSON.stringify(name)}];`).join(" ")} });`);
+      }));
+    }
+    return standIns.get(file);
+  };
+
+  // Unpacked files load from the disk, each with its real file URL.
   const loaded = new Map();
-  const load = (file) => {
+  const load = (file, chain = []) => {
     if (!loaded.has(file)) {
+      const next = [...chain, file];
       loaded.set(file, (async () => {
-        let code = fs.readFileSync(file, "utf8");
-        if (code.startsWith("#!")) code = `//${code}`;
-        const [imports] = lexer.parse(code);
+        if (file.endsWith(".json")) return blobUrl(`export default ${JSON.stringify(JSON.parse(fs.readFileSync(file, "utf8")))};`);
+        if (isCommonJs(file)) return commonJsModule(file, next);
+        const code = readModule(file);
+        if (/\bcreateRequire\b/.test(code)) await prepare(file, code, next, true);
+        const [imports, exports] = lexer.parse(code);
         let out = "";
         let cursor = 0;
         for (const entry of imports) {
@@ -299,25 +1563,268 @@ export default { createRequire };`),
             continue;
           }
           const specifier = entry.n;
-          if (specifier === undefined) continue;
-          const bare = specifier.replace(/^node:/, "");
-          let target;
-          if (specifier.startsWith(".") || specifier.startsWith("/")) {
-            target = await load(resolveFile(file, specifier));
-          } else {
-            target = BUILTINS.has(bare) ? builtinUrl(bare) : dependencyUrl(specifier);
+          if (specifier === undefined) {
+            // import(expression): resolved like Node when it runs.
+            if (entry.d > -1) {
+              out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, `;
+              cursor = entry.d + 1;
+            }
+            continue;
           }
+          if (entry.d > -1 && entry.se > entry.ss && onDisk(specifier)) {
+            out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, ${JSON.stringify(specifier)})`;
+            cursor = entry.se;
+            continue;
+          }
+          const where = await locate(file, specifier, entry.d === -1 ? code.slice(entry.ss, entry.se) : "");
+          const target = where.url ?? (next.includes(where.file) ? await standIn(where.file) : await load(where.file, next));
           out += code.slice(cursor, entry.s) + (entry.d > -1 ? JSON.stringify(target) : target);
           cursor = entry.e;
+          // A blob is JavaScript, so `with { type: "json" }` would refuse it.
+          if (entry.d === -1 && entry.a > -1 && where.file?.endsWith(".json")) {
+            out += code[entry.e];
+            cursor = code.indexOf("}", entry.a) + 1;
+          }
         }
-        return blobUrl(out + code.slice(cursor));
+        out += code.slice(cursor);
+        if (standIns.has(file)) {
+          // The stand-in gets each export as soon as it exists: hoisted
+          // functions before the module body runs, local bindings once it has
+          // run, and anything re-exported from elsewhere when the import settles.
+          const key = JSON.stringify(file);
+          const local = exports.filter((entry) => entry.ln && /^[A-Za-z_$][\w$]*$/.test(entry.ln));
+          const getters = (list) => `{ ${list.map((entry) => `get ${JSON.stringify(entry.n)}() { return ${entry.ln}; }`).join(", ")} }`;
+          const hoisted = local.filter((entry) => /\bfunction\s*\*?\s*$/.test(code.slice(Math.max(0, entry.ls - 40), entry.ls)));
+          if (hoisted.length) out = `self.fillStandIn.get(${key})?.(${getters(hoisted)});\n${out}`;
+          if (local.length) out += `\n;self.fillStandIn.get(${key})?.(${getters(local)});`;
+          out += `\n;import(import.meta.url).then((ns) => self.fillStandIn.get(${key})?.(ns));`;
+        }
+        return blobUrl(out);
       })());
     }
     return loaded.get(file);
   };
+  self.importFromDisk = async (from, specifier) => {
+    const where = await locate(from, specifier);
+    return import(where.url ?? (await load(where.file)));
+  };
 
-  await import(await load(entryPath));
-  self.postMessage({ type: "started" });
+  // CommonJS. require() is synchronous, so before a file runs, everything it
+  // names in a require("...") call (and, for an ES module that makes a
+  // require with createRequire, every Node module it names) is loaded. A
+  // require of something that failed to load throws that error.
+  const loadedBuiltins = new Map();
+  const namespaces = new Map();
+  const failures = new Map();
+  const cache = Object.create(null);
+  let mainModule;
+  const isCommonJs = (file) => {
+    if (file.endsWith(".cjs")) return true;
+    if (file.endsWith(".mjs") || file.endsWith(".json")) return false;
+    for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+      if (isFile(`${dir}/package.json`)) {
+        let type;
+        try { type = JSON.parse(fs.readFileSync(`${dir}/package.json`, "utf8")).type; } catch (error) { console.debug(`unreadable ${dir}/package.json`, error); }
+        if (type === "module") return false;
+        if (type === "commonjs") return true;
+        break;
+      }
+      if (dir === "/") break;
+    }
+    try { return !lexer.parse(readModule(file))[3]; } catch { return true; }
+  };
+  // What require() of a "#" specifier maps to in the package's imports field.
+  const requireImport = (owner, id) => {
+    const [first, second] = owner.node ? [REQUIRE_CONDITIONS, NODE_CONDITIONS] : [BROWSER_REQUIRE_CONDITIONS, BROWSER_CONDITIONS];
+    try { return resolveImports(owner.manifest, id, first); } catch { return resolveImports(owner.manifest, id, second); }
+  };
+  const resolveRequire = (from, id) => {
+    const owner = ownerOf(from);
+    if (id.startsWith("#")) {
+      const mapped = requireImport(owner, id);
+      if (!mapped.startsWith("./")) return resolveRequire(from, mapped);
+      return swapFile(owner, packageFile(owner, mapped));
+    }
+    if (id.startsWith(".") || id.startsWith("/")) return swapFile(owner, resolveFile(from, id, true));
+    const target = bareTarget(owner, id);
+    if (target.swap) return target.swap.startsWith(".") ? swapFile(owner, packageFile(owner, target.swap)) : resolveRequire(from, target.swap);
+    if (target.builtin) return { builtin: target.builtin };
+    if (target.url) return target;
+    const entry = resolveSync(owner, target.name);
+    if (!entry) throw Object.assign(new Error(`Cannot find module '${id}'`), { code: "MODULE_NOT_FOUND" });
+    return entryFile(use(entry), target.subpath, true);
+  };
+  const loadBuiltin = (name) => {
+    if (!loadedBuiltins.has(name)) {
+      const value = Object.hasOwn(overlays, name) ? overlay(name).then((loaded) => loaded.value) : Promise.resolve(builtinUrl(name)).then((url) => import(url)).then(interop);
+      loadedBuiltins.set(name, value.catch((error) => {
+        if (Object.hasOwn(overlays, name)) console.warn(`fx-mcp-host: node:${name} failed to load: ${error?.message ?? error}`);
+        const fail = function () { throw new Error(`node:${name} is not available in a browser`); };
+        const stub = new Proxy(fail, { get: (_, key) => (key === "then" ? undefined : stub), apply: fail, construct: fail });
+        return stub;
+      }).then((value) => {
+        loadedBuiltins.set(name, { value });
+        return value;
+      }));
+    }
+    return loadedBuiltins.get(name);
+  };
+  const prepareOne = async (from, id, chain) => {
+    try {
+      const owner = ownerOf(from);
+      // A "#" import mapped to a package needs that package installed first, like a bare require.
+      const bare = id.startsWith("#") ? requireImport(owner, id) : id;
+      if (!/^[./#]/.test(bare)) {
+        let target = bareTarget(owner, bare);
+        while (target.swap && !target.swap.startsWith(".")) target = bareTarget(owner, target.swap);
+        if (target.name) await resolveDependency(owner, target.name);
+      }
+      const target = resolveRequire(from, id);
+      if (target.builtin) return void (await loadBuiltin(target.builtin));
+      if (target.url) {
+        if (!namespaces.has(target.url)) namespaces.set(target.url, import(target.url).then((ns) => namespaces.set(target.url, { ns })));
+        return void (await namespaces.get(target.url));
+      }
+      if (target.file.endsWith(".json")) return;
+      if (isCommonJs(target.file)) return void (await prepareCommonJs(target.file, chain));
+      if (chain.includes(target.file)) throw new Error(`${id} is an ES module in an import cycle with ${from}`);
+      waitFor(from, target.file);
+      if (!namespaces.has(target.file)) {
+        namespaces.set(target.file, load(target.file, chain).then((url) => import(url)).then((ns) => namespaces.set(target.file, { ns })));
+      }
+      await namespaces.get(target.file);
+    } catch (error) {
+      failures.set(`${from}\0${id}`, error);
+    }
+  };
+  const BUILTIN_NAME = /["'](node:)?([a-z_0-9]+(?:\/[a-z_0-9]+)?)["']/g;
+  const REQUIRE_CALL = /(?:\b|_)require\s*\(\s*(["'])([^"'\n]+)\1\s*\)/g;
+  const prepare = async (from, code, chain, builtinNames = false) => {
+    const ids = new Set([...code.matchAll(REQUIRE_CALL)].map((match) => match[2]));
+    if (builtinNames) {
+      for (const match of code.matchAll(BUILTIN_NAME)) if (BUILTINS.has(match[2])) ids.add(match[2]);
+    }
+    await Promise.all([...ids].map((id) => prepareOne(from, id, chain)));
+  };
+  // A file another chain is already preparing is waited for, so it never runs
+  // before its requires arrive, unless that file already waits on this one.
+  const prepared = new Map();
+  const waitsOn = new Map();
+  const reaches = (from, to) => {
+    const seen = new Set([from]);
+    const stack = [from];
+    while (stack.length) {
+      const file = stack.pop();
+      if (file === to) return true;
+      for (const next of waitsOn.get(file) ?? []) if (!seen.has(next)) { seen.add(next); stack.push(next); }
+    }
+    return false;
+  };
+  const waitFor = (waiter, file) => {
+    if (!waiter || waiter === file) return;
+    if (!waitsOn.has(waiter)) waitsOn.set(waiter, new Set());
+    waitsOn.get(waiter).add(file);
+  };
+  const prepareCommonJs = (file, chain) => {
+    const waiter = chain.at(-1);
+    if (prepared.has(file) && (chain.includes(file) || (waiter && reaches(file, waiter)))) return Promise.resolve();
+    waitFor(waiter, file);
+    // Recorded before it starts, so a require cycle finds it.
+    if (!prepared.has(file)) prepared.set(file, Promise.resolve().then(() => prepare(file, readModule(file), [...chain, file])));
+    return prepared.get(file);
+  };
+  const createRequire = (from) => {
+    const require = (id) => {
+      if (typeof id !== "string") throw new TypeError("The \"id\" argument must be of type string");
+      const failed = failures.get(`${from}\0${id}`);
+      if (failed) throw failed;
+      const target = resolveRequire(from, id);
+      // Node has no node:sqlite before 22.5, so code requires it in a try and falls back.
+      if (target.builtin === "sqlite") throw Object.assign(new Error("No such built-in module: node:sqlite"), { code: "ERR_UNKNOWN_BUILTIN_MODULE" });
+      if (target.builtin) {
+        const loaded = loadedBuiltins.get(target.builtin);
+        if (!loaded || !("value" in loaded)) throw Object.assign(new Error(`require("${id}") needs node:${target.builtin}, which was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
+        return loaded.value;
+      }
+      const key = target.url ?? target.file;
+      if (target.file?.endsWith(".json")) {
+        cache[key] ??= { id: key, filename: key, loaded: true, exports: JSON.parse(fs.readFileSync(key, "utf8")) };
+        return cache[key].exports;
+      }
+      if (target.file && isCommonJs(target.file)) return runCommonJs(target.file, from);
+      const loaded = namespaces.get(key);
+      if (!loaded || !("ns" in loaded)) throw Object.assign(new Error(`require("${id}") was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
+      return target.url ? interop(loaded.ns) : loaded.ns;
+    };
+    // As in Node, resolving a package that isn't installed throws, so code
+    // that probes for an optional package takes its fallback.
+    require.resolve = (id) => {
+      const target = resolveRequire(from, String(id));
+      return target.builtin ?? target.file ?? id;
+    };
+    require.resolve.paths = () => [];
+    require.cache = cache;
+    require.extensions = Object.create(null);
+    Object.defineProperty(require, "main", { get: () => mainModule, enumerable: true });
+    return require;
+  };
+  self.createRequire = (from) => {
+    const file = String(from?.href ?? from).replace(/^file:\/\//, "");
+    return createRequire(file.endsWith("/") ? `${file}index.js` : file);
+  };
+  // CommonJS code runs from a Function, where import() would resolve against
+  // the worker; each one resolves from the file instead.
+  const dynamicImports = (file, code) => {
+    let imports;
+    try { [imports] = lexer.parse(code); } catch { return code; }
+    let out = "";
+    let cursor = 0;
+    for (const entry of imports) {
+      if (entry.d < 0) continue;
+      out += code.slice(cursor, entry.ss) + `self.importFromDisk(${JSON.stringify(file)}, `;
+      cursor = entry.d + 1;
+    }
+    return out + code.slice(cursor);
+  };
+  const runCommonJs = (file, parent, main = false) => {
+    if (cache[file]) return cache[file].exports;
+    const module = { id: file, filename: file, path: path.dirname(file), exports: {}, loaded: false, children: [], paths: [], parent: cache[parent] };
+    module.require = createRequire(file);
+    cache[file] = module;
+    if (main) mainModule = module;
+    try {
+      const run = new Function("exports", "require", "module", "__filename", "__dirname", `${dynamicImports(file, readModule(file))}\n//# sourceURL=file://${file}`);
+      run.call(module.exports, module.exports, module.require, module, file, path.dirname(file));
+    } catch (error) {
+      delete cache[file];
+      throw error;
+    }
+    module.loaded = true;
+    return module.exports;
+  };
+  // An ES module importing a CommonJS file gets module.exports as its default
+  // export and the exports' own keys as named exports.
+  self.commonJsExports = new Map();
+  const commonJsModule = async (file, chain) => {
+    await prepareCommonJs(file, chain.at(-1) === file ? chain.slice(0, -1) : chain);
+    const value = runCommonJs(file);
+    self.commonJsExports.set(file, value);
+    const names = value !== null && (typeof value === "object" || typeof value === "function")
+      ? Object.keys(value).filter((name) => IDENTIFIER.test(name) && name !== "default")
+      : [];
+    const key = JSON.stringify(file);
+    return blobUrl(`const m = self.commonJsExports.get(${key});
+export default m;
+${exportsOf("m", names)}`);
+  };
+
+  if (isCommonJs(entryPath)) {
+    await prepareCommonJs(entryPath, []);
+    runCommonJs(entryPath, undefined, true);
+  } else {
+    await import(await load(entryPath));
+  }
+  markStarted();
 }
 
 self.onmessage = ({ data }) => {
@@ -333,7 +1840,9 @@ if (window.parent === window || window.origin !== "null") {
 }
 
 // Relays each server between the page (over its MessagePort) and its worker.
-const workerSource = URL.createObjectURL(new Blob([document.getElementById("server-worker").textContent], { type: "text/javascript" }));
+// A data: URL, not a blob: one: Chrome treats a worker started from this opaque
+// origin's blob: URL as insecure and leaves out crypto.subtle and crypto.randomUUID.
+const workerSource = `data:text/javascript;charset=utf-8,${encodeURIComponent(document.getElementById("server-worker").textContent)}`;
 const maxWorkers = 16;
 const workers = new Set();
 
@@ -345,8 +1854,8 @@ window.addEventListener("message", (event) => {
     port.close();
     return;
   }
-  // A classic worker: Chrome will not start a module worker from an opaque origin's
-  // blob URL. The worker loads its modules with import(), which classic workers have.
+  // A classic worker: Chrome will not start a module worker from an opaque origin.
+  // The worker loads its modules with import(), which classic workers have.
   const worker = new Worker(workerSource);
   workers.add(worker);
   const stop = () => {

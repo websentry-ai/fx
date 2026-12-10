@@ -1,0 +1,356 @@
+{
+ "env": {
+  "FIRECRAWL_API_KEY": "fc-dummy",
+  "TAVILY_API_KEY": "tvly-dummy",
+  "EXA_API_KEY": "dummy",
+  "BRAVE_API_KEY": "dummy",
+  "SLACK_BOT_TOKEN": "xoxb-dummy",
+  "SLACK_TEAM_ID": "T0",
+  "GOOGLE_MAPS_API_KEY": "dummy",
+  "GITHUB_PERSONAL_ACCESS_TOKEN": "dummy",
+  "GITLAB_PERSONAL_ACCESS_TOKEN": "dummy",
+  "EVERART_API_KEY": "dummy",
+  "PERPLEXITY_API_KEY": "dummy",
+  "API_TOKEN": "dummy",
+  "APIFY_TOKEN": "dummy",
+  "PRIVATE_APP_ACCESS_TOKEN": "dummy",
+  "AIRTABLE_API_KEY": "dummy",
+  "FIGMA_API_KEY": "dummy",
+  "BROWSERBASE_API_KEY": "dummy",
+  "BROWSERBASE_PROJECT_ID": "dummy",
+  "GEMINI_API_KEY": "dummy",
+  "STRIPE_SECRET_KEY": "sk_test_dummy",
+  "SUPABASE_ACCESS_TOKEN": "sbp_dummy",
+  "HEROKU_API_KEY": "dummy",
+  "UPSTASH_EMAIL": "a@b.c",
+  "UPSTASH_API_KEY": "dummy",
+  "PINECONE_API_KEY": "dummy",
+  "ES_URL": "http://localhost:9200",
+  "ES_API_KEY": "dummy",
+  "LARA_ACCESS_KEY_ID": "dummy",
+  "LARA_ACCESS_KEY_SECRET": "dummy",
+  "SEARXNG_URL": "http://localhost:8080",
+  "SENTRY_ACCESS_TOKEN": "dummy",
+  "NOTION_TOKEN": "ntn_dummy",
+  "API_KEY": "dummy",
+  "TWENTY_FIRST_API_KEY": "dummy",
+  "MYSQL_HOST": "127.0.0.1",
+  "MYSQL_USER": "root",
+  "MYSQL_PASS": "x",
+  "MYSQL_DB": "db",
+  "HF_TOKEN": "dummy",
+  "MDB_MCP_CONNECTION_STRING": "mongodb://localhost/db",
+  "AZURE_DEVOPS_ORG": "dummy"
+ },
+ "servers": [
+  {
+   "pkg": "@modelcontextprotocol/server-memory",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-filesystem",
+   "args": [
+    "/tmp"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-everything",
+   "args": [
+    "stdio"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-sequential-thinking",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-github",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-brave-search",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-slack",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-google-maps",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-gdrive",
+   "args": [],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-postgres",
+   "args": [
+    "postgresql://localhost/db"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-puppeteer",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-redis",
+   "args": [
+    "redis://localhost:6379"
+   ],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-everart",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-gitlab",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@modelcontextprotocol/server-pdf",
+   "args": [
+    "--stdio"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@upstash/context7-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "firecrawl-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "tavily-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "exa-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@notionhq/notion-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@supabase/mcp-server-supabase",
+   "args": [
+    "--access-token=sbp_dummy"
+   ],
+   "expect": "network"
+  },
+  {
+   "pkg": "@stripe/mcp",
+   "args": [
+    "--tools=all",
+    "--api-key=sk_test_dummy"
+   ],
+   "expect": "network"
+  },
+  {
+   "pkg": "@sentry/mcp-server",
+   "args": [
+    "--access-token=dummy"
+   ],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@playwright/mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@browserbasehq/mcp-server-browserbase",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@21st-dev/magic",
+   "args": [],
+   "expect": "network"
+  },
+  {
+   "pkg": "@heroku/mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@neondatabase/mcp-server-neon",
+   "args": [],
+   "expect": "unknown"
+  },
+  {
+   "pkg": "airtable-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@openbnb/mcp-server-airbnb",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@kimtaeyoon83/mcp-server-youtube-transcript",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "figma-developer-mcp",
+   "args": [
+    "--figma-api-key=dummy",
+    "--stdio"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@wonderwhy-er/desktop-commander",
+   "args": [],
+   "expect": "browser"
+  },
+  {
+   "pkg": "mcp-remote",
+   "args": [
+    "https://mcp.example.com/sse"
+   ],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@perplexity-ai/mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@brightdata/mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@apify/actors-mcp-server",
+   "args": [],
+   "expect": "network"
+  },
+  {
+   "pkg": "mongodb-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@hubspot/mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@shopify/dev-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "duckduckgo-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@upstash/mcp-server",
+   "args": [],
+   "expect": "network"
+  },
+  {
+   "pkg": "@executeautomation/playwright-mcp-server",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@agentdeskai/browser-tools-mcp",
+   "args": [],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@cloudflare/mcp-server-cloudflare",
+   "args": [
+    "run",
+    "0123456789abcdef"
+   ],
+   "expect": "browser"
+  },
+  {
+   "pkg": "mcp-server-kubernetes",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@azure-devops/mcp",
+   "args": [
+    "dummyorg"
+   ],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@translated/lara-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "mcp-searxng",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@pinecone-database/mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@elastic/mcp-server-elasticsearch",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@benborla29/mcp-server-mysql",
+   "args": [],
+   "expect": "browser"
+  },
+  {
+   "pkg": "obsidian-mcp",
+   "args": [
+    "/tmp"
+   ],
+   "expect": "browser"
+  },
+  {
+   "pkg": "chrome-devtools-mcp",
+   "args": [],
+   "expect": "tools"
+  },
+  {
+   "pkg": "@gongrzhe/server-gmail-autoauth-mcp",
+   "args": [],
+   "expect": "browser"
+  },
+  {
+   "pkg": "@llmindset/mcp-hfspace",
+   "args": [],
+   "expect": "network"
+  }
+ ]
+}
