@@ -315,9 +315,11 @@ const sources = {
   "/h.js": 'import { h } from "./g.js";\nexport const fromG = h();',
   "/p.js": 'import { later } from "./q.js";\nimport{later as again}from"./q.js";\nimport qd from "./q.js";\nexport { later, again as renamed, qd };',
   "/q.js": 'import * as p from "./p.js";\nexport const later = "q-later";\nexport default "q-default";\nexport const readP = () => `${p.later}/${p.renamed}/${p.qd}`;',
+  "/r.js": 'import * as s from "./s.js";\nexport { s as ns };',
+  "/s.js": 'import { ns } from "./r.js";\nexport const seenNs = typeof ns;\nexport const marker = "s-marker";',
   "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
 };
-const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"], ["./g.js", "/g.js"], ["./h.js", "/h.js"], ["./p.js", "/p.js"], ["./q.js", "/q.js"]]);
+const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"], ["./g.js", "/g.js"], ["./h.js", "/h.js"], ["./p.js", "/p.js"], ["./q.js", "/q.js"], ["./r.js", "/r.js"], ["./s.js", "/s.js"]]);
 const forms = Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, toCommonJs(code, { file, imports: resolved, lexer, sucrase })]));
 const cache = new Map();
 const requireCycle = (file) => {
@@ -343,6 +345,8 @@ assert.equal(d.seen(), "d-default", "an anonymous default function is hoisted, a
 assert.equal(d.default.name, "default", "an anonymous default function keeps the name default");
 assert.equal(requireCycle("/g.js").seenG(), "local-h", "a hoisted function named like an import's file is still hoisted");
 assert.equal(requireCycle("/q.js").readP(), "q-later/q-later/q-default", "a re-exported import stays live, as in Node");
+const r = requireCycle("/r.js");
+assert.equal(`${r.ns.seenNs}/${r.ns.marker}`, "object/s-marker", "a re-exported namespace import exists before its module runs, as in Node");
 for (const source of ['export default async /* a */ function // b\n* /* c */ () { yield 1; }', 'export default function* named() { yield 1; }']) {
   const form = toCommonJs(`import "./a.js";\n${source}`, { file: "/f.js", imports: resolved, lexer, sucrase });
   const module = { exports: {} };

@@ -680,10 +680,12 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
   // A re-exported import reads the other module's export on each access, as
   // Node's live binding does; sucrase's `exports.x = _m.x` copy is ignored.
-  const own = exports.filter((entry) => importedLocals.get(entry.ln)?.imported !== "*");
-  const getters = own.map((entry, i) => {
+  // A namespace import is the module itself, or one wrapped object for CommonJS.
+  const read = (imported) => imported === "*" ? "m?.__esModule ? m : (ns ??= { ...m, default: m })" :
+    imported === "default" ? "m?.__esModule ? m.default : m" : `m?.[${JSON.stringify(imported)}]`;
+  const getters = exports.map((entry, i) => {
     const source = importedLocals.get(entry.ln);
-    if (source) return `Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => { const m = require(${JSON.stringify(source.from)}); return ${source.imported === "default" ? "m?.__esModule ? m.default : m" : `m?.[${JSON.stringify(source.imported)}]`}; }, set() { self.refreshCycleBindings?.(); } });`;
+    if (source) return `{ let ns; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => { const m = require(${JSON.stringify(source.from)}); return ${read(source.imported)}; }, set() { self.refreshCycleBindings?.(); } }); }`;
     const local = entry.ln && IDENTIFIER.test(entry.ln) && (hoisted.has(entry.ln) || declares(entry.ln)) ? entry.ln : null;
     return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
   }).join("\n");
