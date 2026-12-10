@@ -483,6 +483,18 @@ function integrityMetadata(integrity) {
   return entries.filter((entry) => entry.algorithm === strongest).map((entry) => entry.value).join(" ");
 }
 
+// The first version of a name installs where Node finds it from anywhere; any
+// other version goes in its own folder under /node_modules/.store.
+function installFolder(name, real, version, hoisted) {
+  const folder = hoisted
+    ? `/node_modules/${name}`
+    : `/node_modules/.store/${String(real).replace("/", "+")}@${version}/node_modules/${name}`;
+  if (!PACKAGE_NAME.test(name) || !PACKAGE_NAME.test(real) || typeof version !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+-]*$/.test(version)) {
+    throw new Error(`${name} cannot be installed at ${folder}`);
+  }
+  return folder;
+}
+
 function unpackTar(tar, fs, root) {
   const text = (from, length) => new TextDecoder().decode(tar.subarray(from, from + length)).replace(/\0.*$/s, "");
   let fileCount = 0;
@@ -1261,10 +1273,7 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
         // The first version of a name sits where Node finds it from anywhere;
         // others sit in a folder of their own.
         const hoisted = !versionsOf.has(name) && !fs.existsSync(`/node_modules/${name}`);
-        const dir = hoisted ? `/node_modules/${name}` : `/node_modules/.store/${real.replace("/", "+")}@${picked.version}/node_modules/${name}`;
-        if (!PACKAGE_NAME.test(name) || !/^\/node_modules\/[^.]/.test(dir) || dir.split("/").some((part) => part === "." || part === "..")) {
-          throw new Error(`${name} cannot be installed at ${dir}`);
-        }
+        const dir = installFolder(name, real, picked.version, hoisted);
         if (hoisted) versionsOf.set(name, []);
         await unpackTarball(picked.dist.tarball, picked.dist.integrity, fs, dir);
         let own;

@@ -216,7 +216,20 @@ for (const bad of ["..", "../evil", "@scope/..", "@../x", ".hidden", "a/b", "@sc
 for (const good of ["zod", "@modelcontextprotocol/sdk", "lodash.merge", "a-b_c~d"]) assert.equal(packageName.test(good), true, `${good} is a package name`);
 assert.match(workerSource, /if \(!PACKAGE_NAME\.test\(name\)\) throw new Error\(`\$\{owner\.manifest/, "dependency names are checked");
 assert.match(workerSource, /if \(!PACKAGE_NAME\.test\(real\)\) throw/, "alias targets are checked");
-assert.match(workerSource, /cannot be installed at/, "install folders stay under /node_modules");
+const installFolder = vm.runInContext("installFolder", context);
+assert.equal(installFolder("zod", "zod", "4.1.12", true), "/node_modules/zod");
+assert.equal(
+  installFolder("zod", "zod", "3.25.76", false),
+  "/node_modules/.store/zod@3.25.76/node_modules/zod",
+  "a second version of a name installs in the version store",
+);
+assert.equal(
+  installFolder("@scope/pkg", "@scope/real", "1.0.0-beta.1+build", false),
+  "/node_modules/.store/@scope+real@1.0.0-beta.1+build/node_modules/@scope/pkg",
+);
+for (const [name, real, version] of [["../evil", "zod", "1.0.0"], ["zod", "../evil", "1.0.0"], ["zod", "zod", "../../x"], ["zod", "zod", "1.0.0/x"], ["zod", "zod", ".."], ["zod", "zod", undefined]]) {
+  assert.throws(() => installFolder(name, real, version, false), /cannot be installed at/, `${name} ${real}@${version} is refused`);
+}
 
 // require() of an ES module: CommonJS gets module.exports back when the
 // default export holds every named export, and the namespace otherwise.
