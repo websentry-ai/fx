@@ -175,6 +175,10 @@ assert.match(read("sdk/mcp.js"), /source: \{ server, tool: tool\.name \}/, "sdk/
 assert.match(read("sdk/mcp-browser.js"), /server: server\.name/, "sdk/mcp-browser.js no longer tells the adapter which server it speaks to");
 assert.match(read("sdk/fx-sdk.d.ts"), /source\?: \{ server\?: string; tool: string \}/, "sdk/fx-sdk.d.ts lost HostTool.source");
 
+// 2g. A host keeps only some slash commands; test-term-slash-commands.mjs proves the behaviour.
+assert.match(main, /hostSlashCommandCount/, "src/main.zig no longer applies the host's FX_SLASH_COMMANDS list");
+assert.match(sdkSource, /FX_SLASH_COMMANDS/, "sdk/fx-sdk.js no longer maps slashCommands to FX_SLASH_COMMANDS");
+
 // 3. A host that runs MCP servers in the page ships with the SDK.
 for (const file of ["sdk/mcp-browser.js", "sdk/mcp-install.js", "sdk/mcp-oauth.js", "sdk/mcp-host.html"]) {
   assert.ok(read(file).length > 0, `${file} is missing from the fork`);
@@ -202,6 +206,7 @@ assert.match(notice, /reviewToolCall/, "NOTICE.unbound no longer records the pre
 assert.match(notice, /debug_trace\.zig/, "NOTICE.unbound no longer records the wasm turn IDs");
 assert.match(notice, /multi-line approval explanation/, "NOTICE.unbound no longer records the multi-line ask reason");
 assert.match(notice, /`summary` on an ask or deny review/, "NOTICE.unbound no longer records the review summary");
+assert.match(notice, /FX_SLASH_COMMANDS/, "NOTICE.unbound no longer records the host slash command list");
 assert.match(notice, /actions\/download-artifact at v8\.0\.2/, "NOTICE.unbound no longer records the download-artifact pin");
 
 console.error("unbound fork guards passed");

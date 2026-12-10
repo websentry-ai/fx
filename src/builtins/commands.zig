@@ -480,6 +480,28 @@ pub const slash_specs = [_]SlashSpec{
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
 
+/// Host setting: comma-separated slash commands to keep; unset or blank keeps all of them.
+pub const slash_commands_env = "FX_SLASH_COMMANDS";
+
+/// Fills `storage` with the commands `keep` names and returns their count, or null to keep the full registry.
+/// A list that names no command is a host mistake, so it keeps every command rather than none.
+pub fn hostSlashCommandCount(keep: ?[]const u8, storage: *[slash_specs.len]SlashSpec) ?usize {
+    const list = keep orelse return null;
+    if (std.mem.trim(u8, list, ", \t\r\n").len == 0) return null;
+    const count = command_specs.keptSlashRegistry(slash_registry, list, storage).commands.len;
+    return if (count == 0) null else count;
+}
+
+/// The startup warning for a keep list with a name that is no slash command, or null when every name is one.
+pub fn hostSlashCommandWarning(buf: []u8, keep: ?[]const u8, kept_count: ?usize) ?[]const u8 {
+    const list = keep orelse return null;
+    const unknown = command_specs.firstUnknownSlashName(slash_registry, list) orelse return null;
+    return if (kept_count == null)
+        std.fmt.bufPrint(buf, "{s} names no slash command (first: {s}), so every command stays available.", .{ slash_commands_env, unknown }) catch null
+    else
+        std.fmt.bufPrint(buf, "{s} has {s}, which is not a slash command; it was skipped.", .{ slash_commands_env, unknown }) catch null;
+}
+
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
 }
@@ -592,6 +614,32 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
+}
+
+test "host slash command list keeps the full registry when unset or blank" {
+    var storage: [slash_specs.len]SlashSpec = undefined;
+    try std.testing.expect(hostSlashCommandCount(null, &storage) == null);
+    try std.testing.expect(hostSlashCommandCount(" , ", &storage) == null);
+    try std.testing.expectEqual(@as(?usize, 2), hostSlashCommandCount("help,/model", &storage));
+    try std.testing.expectEqual(SlashKind.help, storage[0].kind);
+    try std.testing.expectEqual(SlashKind.model, storage[1].kind);
+}
+
+test "host slash command list that names no command keeps everything and warns" {
+    var storage: [slash_specs.len]SlashSpec = undefined;
+    var buf: [256]u8 = undefined;
+    const typo = hostSlashCommandCount("hlep,claer", &storage);
+    try std.testing.expect(typo == null);
+    const all_warning = hostSlashCommandWarning(&buf, "hlep,claer", typo).?;
+    try std.testing.expect(std.mem.find(u8, all_warning, "hlep") != null);
+    try std.testing.expect(std.mem.find(u8, all_warning, "every command") != null);
+
+    const partial = hostSlashCommandCount("help,nope", &storage);
+    try std.testing.expectEqual(@as(?usize, 1), partial);
+    const skip_warning = hostSlashCommandWarning(&buf, "help,nope", partial).?;
+    try std.testing.expect(std.mem.find(u8, skip_warning, "nope") != null);
+    try std.testing.expect(hostSlashCommandWarning(&buf, "help,clear,new,mcp,skills", 5) == null);
+    try std.testing.expect(hostSlashCommandWarning(&buf, null, null) == null);
 }
 
 test "retired appearance slash commands are not registered" {

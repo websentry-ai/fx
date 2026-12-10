@@ -98,6 +98,16 @@ function agentEnvironment(options) {
   };
 }
 
+// slashCommands keeps only the named built-in slash commands; fx reads it as FX_SLASH_COMMANDS.
+function terminalEnvironment(options) {
+  const names = options.slashCommands;
+  if (names === undefined) return options.env;
+  if (!Array.isArray(names) || names.length === 0 || !names.every((name) => typeof name === "string" && /^\/?[a-z][a-z0-9-]*$/i.test(name))) {
+    throw new TypeError("slashCommands must be a non-empty array of slash command names");
+  }
+  return { ...options.env, FX_SLASH_COMMANDS: names.join(",") };
+}
+
 async function cancelResponseBody(response) {
   try {
     await response.body?.cancel();
@@ -1210,6 +1220,7 @@ async function instantiate(options) {
 
 export async function createFxTerminal(options) {
   if (!options?.terminal) throw new TypeError("terminal is required");
+  const env = terminalEnvironment(options);
   const emit = (type, detail = {}) => {
     try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
   };
@@ -1288,6 +1299,7 @@ export async function createFxTerminal(options) {
   emit("runtime.start", { surface: "terminal" });
   const runtime = await instantiate({
     ...options,
+    env,
     emit,
     stdout,
     onTerminalPoll,

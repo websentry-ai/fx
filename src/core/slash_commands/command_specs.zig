@@ -188,6 +188,56 @@ pub fn childChatSlashRegistry(
     return .{ .commands = storage[0..count] };
 }
 
+/// Keeps the commands that a comma-separated list such as "help,/clear" names by command or alias.
+pub fn keptSlashRegistry(registry: SlashRegistry, keep: []const u8, storage: []SlashSpec) SlashRegistry {
+    var count: usize = 0;
+    for (registry.commands) |spec| {
+        if (!slashListNames(keep, spec)) continue;
+        std.debug.assert(count < storage.len);
+        storage[count] = spec;
+        count += 1;
+    }
+    return .{ .commands = storage[0..count] };
+}
+
+pub fn registryHasKind(registry: SlashRegistry, kind: SlashKind) bool {
+    for (registry.commands) |spec| {
+        if (spec.kind == kind) return true;
+    }
+    return false;
+}
+
+fn slashListNames(list: []const u8, spec: SlashSpec) bool {
+    var names = std.mem.tokenizeAny(u8, list, ", \t\r\n");
+    while (names.next()) |raw| {
+        if (slashNameMatches(raw, spec)) return true;
+    }
+    return false;
+}
+
+fn slashNameMatches(raw: []const u8, spec: SlashSpec) bool {
+    const name = if (raw[0] == '/') raw[1..] else raw;
+    if (name.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(name, spec.command[1..])) return true;
+    for (spec.aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(name, alias[1..])) return true;
+    }
+    return false;
+}
+
+/// The first name in a keep list that is no command or alias in `registry`, so a typo can be reported.
+pub fn firstUnknownSlashName(registry: SlashRegistry, keep: []const u8) ?[]const u8 {
+    var names = std.mem.tokenizeAny(u8, keep, ", \t\r\n");
+    outer: while (names.next()) |raw| {
+        if (raw.len == 1 and raw[0] == '/') return raw;
+        for (registry.commands) |spec| {
+            if (slashNameMatches(raw, spec)) continue :outer;
+        }
+        return raw;
+    }
+    return null;
+}
+
 pub const HelpMenu = struct {
     active: bool = false,
     category: ?SlashPresentationCategory = null,
@@ -207,16 +257,25 @@ pub const HelpMenu = struct {
         self.window_start = 0;
     }
 
-    pub fn cycleCategory(self: *HelpMenu, delta: i32) bool {
+    pub fn cycleCategory(self: *HelpMenu, registry: SlashRegistry, delta: i32) bool {
         if (!self.active or delta == 0) return false;
         const count: i32 = @intCast(std.meta.fields(SlashPresentationCategory).len + 1);
+        const step: i32 = if (delta > 0) 1 else -1;
+        var remaining: i32 = if (delta > 0) delta else -delta;
         var next: i32 = if (self.category) |category|
             @as(i32, @intCast(@intFromEnum(category))) + 1
         else
             0;
-        next += delta;
-        while (next < 0) next += count;
-        while (next >= count) next -= count;
+        while (remaining > 0) : (remaining -= 1) {
+            // Step past tabs whose category has no command in this registry; "All" (0) always shows.
+            var tries: i32 = 0;
+            while (tries < count) : (tries += 1) {
+                next += step;
+                if (next < 0) next += count;
+                if (next >= count) next -= count;
+                if (next == 0 or helpCategoryVisible(registry, @enumFromInt(next - 1))) break;
+            }
+        }
         self.category = if (next == 0)
             null
         else
@@ -411,6 +470,11 @@ pub fn helpCatalogCountForCategory(
         helpCatalogCategoryCount(registry, query, value)
     else
         helpCatalogCount(registry, query);
+}
+
+/// A /help tab shows only when its category has at least one command in the registry.
+pub fn helpCategoryVisible(registry: SlashRegistry, category: SlashPresentationCategory) bool {
+    return helpCatalogCategoryCount(registry, "", category) > 0;
 }
 
 pub fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, category: SlashPresentationCategory) usize {
@@ -1846,6 +1910,58 @@ test "child chat slash registry exposes only locally handled commands" {
     try std.testing.expect(child.matchExact("/models") == null);
     try std.testing.expect(matchesSlashExact(child, "/skills", .skills));
     try std.testing.expect(child.matchExact("/help") == null);
+}
+
+test "help tabs cycle only through categories with commands" {
+    var storage: [testSlashRegistry().commands.len]SlashSpec = undefined;
+    const kept = keptSlashRegistry(testSlashRegistry(), "help,clear", &storage);
+    var menu: HelpMenu = .{ .active = true };
+    var seen_null = false;
+    var steps: usize = 0;
+    while (steps < 4 * std.meta.fields(SlashPresentationCategory).len) : (steps += 1) {
+        const delta: i32 = if (steps % 2 == 0) 1 else -2;
+        try std.testing.expect(menu.cycleCategory(kept, delta));
+        if (menu.category) |category| {
+            try std.testing.expect(helpCategoryVisible(kept, category));
+        } else seen_null = true;
+    }
+    try std.testing.expect(seen_null);
+    try std.testing.expect(!helpCategoryVisible(kept, .account));
+    try std.testing.expect(!helpCategoryVisible(kept, .model));
+}
+
+test "unknown keep-list names are found for the startup warning" {
+    try std.testing.expectEqualStrings("nope", firstUnknownSlashName(testSlashRegistry(), " /help, clear,EXIT,nope ").?);
+    try std.testing.expectEqualStrings("/hlep", firstUnknownSlashName(testSlashRegistry(), "/hlep").?);
+    try std.testing.expect(firstUnknownSlashName(testSlashRegistry(), "help,/clear,EXIT") == null);
+}
+
+test "kept slash registry limits help, completion and lookup to the kept commands" {
+    var storage: [testSlashRegistry().commands.len]SlashSpec = undefined;
+    const kept = keptSlashRegistry(testSlashRegistry(), " /help, clear,EXIT,nope ", &storage);
+
+    try std.testing.expectEqual(@as(usize, 3), kept.commands.len);
+    try std.testing.expect(matchesSlashExact(kept, "/help", .help));
+    try std.testing.expect(matchesSlashExact(kept, "/clear", .clear_screen));
+    try std.testing.expect(matchesSlashExact(kept, "/quit", .quit));
+    try std.testing.expect(kept.lookup("/login") == null);
+    try std.testing.expect(kept.lookup("/credits") == null);
+
+    const help = try renderSlashHelp(std.testing.allocator, kept);
+    defer std.testing.allocator.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "/help") != null);
+    try std.testing.expect(std.mem.find(u8, help, "/login") == null);
+    try std.testing.expectEqual(@as(usize, 3), helpCatalogCountForCategory(kept, null, ""));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(kept, "/lo"));
+    try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(kept, "/cr"));
+    try std.testing.expectEqualStrings("/clear", nthSlashCompletion(kept, "/cl", 0).?);
+}
+
+test "default slash registry still offers every command in help and completion" {
+    const registry = testSlashRegistry();
+    try std.testing.expect(registry.lookup("/login") != null);
+    try std.testing.expect(slashCompletionCount(registry, "/lo") > 0);
+    try std.testing.expect(helpCatalogCountForCategory(registry, null, "") >= registry.commands.len);
 }
 
 test "interactive model command has no plural spelling" {

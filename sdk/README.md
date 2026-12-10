@@ -312,6 +312,17 @@ A hook that throws, rejects or returns anything else fails open: the call
 proceeds as if allowed, and `onEvent` receives `{ type: "tool_review_error" }`.
 Interrupting the turn aborts `signal`, and the call does not run.
 
+### Limiting slash commands
+
+`slashCommands` keeps only the named built-in slash commands, with or without
+the leading `/`. The others leave `/help` and the picker, and typing one runs
+it as an unknown command. Omit it to keep every command. The option sets
+`FX_SLASH_COMMANDS` (for example `help,clear,model`), which native fx reads too.
+
+```js
+const runtime = await createFxTerminal({ terminal, slashCommands: ["help", "clear", "model"] });
+```
+
 ## Backends
 
 ```js

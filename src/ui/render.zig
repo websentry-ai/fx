@@ -175,12 +175,22 @@ fn writeBuildLabel(
 }
 
 pub fn welcomeMessage(alloc: std.mem.Allocator) ![]u8 {
+    return welcomeMessageFor(alloc, true);
+}
+
+/// The startup banner; `help_kept` is false when the host hides /help, so the banner doesn't point to it.
+pub fn welcomeMessageFor(alloc: std.mem.Allocator, help_kept: bool) ![]u8 {
     var label_buf: [welcome_build_label_bytes]u8 = undefined;
     const build_label = try writeBuildLabel(
         &label_buf,
         build_channel,
         main.version,
         build_options.git_commit,
+    );
+    if (!help_kept) return std.fmt.allocPrint(
+        alloc,
+        "{s}𝒇x{s}{s} {s}" ++ reset_style ++ "\n\n",
+        .{ subtitle_style, reset_style, dim_style, build_label },
     );
     return std.fmt.allocPrint(
         alloc,
@@ -895,6 +905,13 @@ test "welcomeMessage keeps only the app name bright" {
     defer std.testing.allocator.free(expected);
 
     try std.testing.expectEqualStrings(expected, message);
+}
+
+test "welcome message leaves out the /help hint when the host hides /help" {
+    const message = try welcomeMessageFor(std.testing.allocator, false);
+    defer std.testing.allocator.free(message);
+    try std.testing.expect(std.mem.indexOf(u8, message, "/help") == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "𝒇x") != null);
 }
 
 test "build label stays bare on the stable channel" {

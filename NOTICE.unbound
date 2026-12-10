@@ -88,6 +88,11 @@ tools. After any merge or rebase from upstream, run:
   build. Upstream returns a fixed 1 there, which gave every turn the same tool
   presentation group, so each later turn's tool calls folded into turn 1's
   summary and no tool line showed after the first message.
+- src/core/slash_commands/command_specs.zig, src/builtins/commands.zig,
+  src/main.zig, sdk/fx-sdk.js, sdk/fx-sdk.d.ts: `FX_SLASH_COMMANDS` (the
+  `slashCommands` terminal option), a comma-separated list of built-in slash
+  commands the host keeps. The rest leave `/help` and the picker and run as an
+  unknown command. Unset keeps every command. Native fx reads it too.
 
 The model reaches a skill through the host tool the page supplies
 (`createBrowserSkillTools`), not through a builtin: the browser tool set

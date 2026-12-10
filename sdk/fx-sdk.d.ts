@@ -109,6 +109,8 @@ export interface FxTerminalOptions {
   interruptKey?: string;
   fetch?: typeof globalThis.fetch;
   env?: Record<string, string>;
+  /** Built-in slash commands to keep, e.g. `["help", "clear"]`; others are hidden and unknown. Omit to keep all. */
+  slashCommands?: string[];
   onEvent?: (event: { type: string; timestamp: number; [key: string]: unknown }) => void;
   [key: string]: unknown;
 }
