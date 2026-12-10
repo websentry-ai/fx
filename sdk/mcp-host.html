@@ -81,7 +81,7 @@ function exportTarget(target, conditions, star, bare = false) {
   }
   if (Array.isArray(target)) {
     for (const entry of target) {
-      const found = exportTarget(entry, conditions, star);
+      const found = exportTarget(entry, conditions, star, bare);
       if (found) return found;
     }
     return null;
@@ -481,6 +481,12 @@ function integrityMetadata(integrity) {
   );
   if (!strongest) throw new Error("the npm package has no supported integrity hash");
   return entries.filter((entry) => entry.algorithm === strongest).map((entry) => entry.value).join(" ");
+}
+
+// The range a package declares for a name. As in npm, optionalDependencies
+// override dependencies of the same name.
+function declaredRange(entry, name) {
+  return entry.optional[name] ?? entry.dependencies[name] ?? entry.peers[name];
 }
 
 // The first version of a name installs where Node finds it from anywhere; any
@@ -1221,7 +1227,7 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
   const rootPackage = describe(pkg, root, manifest, manifest.version, true);
   const installed = [rootPackage];
   const versionsOf = new Map([[pkg, [rootPackage]]]);
-  const byKey = new Map([[`${pkg}@${manifest.version}`, Promise.resolve(rootPackage)]]);
+  const byKey = new Map([[`${pkg}=${pkg}@${manifest.version}`, Promise.resolve(rootPackage)]]);
   const ownerOf = (file) => {
     let best;
     for (const entry of installed) if (file.startsWith(`${entry.dir}/`) && entry.dir.length > (best?.dir.length ?? -1)) best = entry;
@@ -1263,7 +1269,8 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
     return { real: name, range: spec };
   };
   const installVersion = (name, real, picked) => {
-    const key = `${real}@${picked.version}`;
+    // Each alias name gets its own install, even when two aliases name the same package.
+    const key = `${name}=${real}@${picked.version}`;
     if (!byKey.has(key)) {
       if (byKey.size >= MAX_PACKAGES) return Promise.reject(new Error(`${pkg} needs more than ${MAX_PACKAGES} npm packages`));
       byKey.set(key, (async () => {
@@ -1294,8 +1301,8 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
   };
   // What `name` is from `owner`: the version its own range picks, or, for a
   // name it doesn't declare, the copy Node would find already installed.
-  const rangeOf = (owner, name) => owner.dependencies[name] ?? owner.optional[name] ?? owner.peers[name] ??
-    (owner === rootPackage ? undefined : rootPackage.dependencies[name] ?? rootPackage.optional[name]);
+  const rangeOf = (owner, name) => declaredRange(owner, name) ??
+    (owner === rootPackage ? undefined : rootPackage.optional[name] ?? rootPackage.dependencies[name]);
   const resolvedFor = new Map();
   const resolveSync = (owner, name) => resolvedFor.get(`${owner.dir}\0${name}`)?.entry;
   const resolveDependency = (owner, name) => {
@@ -1312,7 +1319,7 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
           for (let round = 0; round < 4; round += 1) {
             const existing = versionsOf.get(name)?.[0];
             if (existing) return existing;
-            const declarer = installed.find((entry) => entry !== owner && (entry.dependencies[name] ?? entry.optional[name] ?? entry.peers[name]) !== undefined);
+            const declarer = installed.find((entry) => entry !== owner && declaredRange(entry, name) !== undefined);
             if (declarer) return resolveDependency(declarer, name);
             const pending = byKey.size;
             await Promise.allSettled([...byKey.values()]);
@@ -1361,7 +1368,9 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
     const relative = `./${file.slice(entry.dir.length + 1)}`;
     for (const key of [relative, relative.replace(/\.(c|m)?js$/, ""), relative.replace(/\/index\.(c|m)?js$/, "")]) {
       const swapped = browserSwap(entry, key);
-      // A file swapped for nothing needs Node, which the host provides, so it loads as is.
+      // A file left out of the browser build loads as is, because the host keeps the
+      // Node built-ins it pairs with: iconv-lite leaves out ./lib/streams and "stream",
+      // then calls require("./streams")(stream) once "stream" has a Transform.
       if (swapped === false) return { file };
       if (typeof swapped === "string") return { file: packageFile(entry, swapped) };
     }

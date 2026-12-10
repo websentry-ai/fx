@@ -129,6 +129,11 @@ assert.equal(resolveExports({ name: "old", main: "lib/index.js" }, ".", nodeCond
 assert.throws(() => resolveExports({ name: "bad", exports: { ".": "../escape.js" } }, ".", nodeConditions), /does not export/);
 assert.equal(resolveImports(sdkManifest, "#shims", nodeConditions), "./dist/shimsNode.mjs");
 assert.equal(resolveImports(sdkManifest, "#dep", nodeConditions), "zod");
+assert.equal(resolveImports({ name: "a", imports: { "#dep": ["zod", "./fallback.js"] } }, "#dep", nodeConditions), "zod", "a bare package in an imports array resolves");
+const declaredRange = vm.runInContext("declaredRange", context);
+assert.equal(declaredRange({ dependencies: { ws: "^7" }, optional: { ws: "^8" }, peers: {} }, "ws"), "^8", "optionalDependencies override dependencies");
+assert.equal(declaredRange({ dependencies: {}, optional: {}, peers: { zod: "^3" } }, "zod"), "^3");
+assert.equal(declaredRange({ dependencies: {}, optional: {}, peers: {} }, "zod"), undefined);
 assert.equal(isNodeResolved("@modelcontextprotocol/server"), true);
 assert.equal(isNodeResolved("@modelcontextprotocol/sdk"), true, "the v1 SDK loads from npm with Node conditions too");
 assert.equal(isNodeResolved("zod"), false);
