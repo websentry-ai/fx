@@ -632,12 +632,11 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   // sucrase writes exported variables only to `exports`, so the setter keeps
   // the value and refreshes ES modules outside the cycle. A hoisted function
   // or a class reads its own binding until sucrase's `exports.x = x` runs.
-  const key = JSON.stringify(file);
   const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
   const own = exports.filter((entry) => !(entry.ln && importText.some((text) => new RegExp(`(^|[^\\w$])${entry.ln.replace(/\$/g, "\\$")}($|[^\\w$])`).test(text))));
   const getters = own.map((entry, i) => {
     const local = entry.ln && IDENTIFIER.test(entry.ln) && declares(entry.ln) ? entry.ln : null;
-    return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.cycleBindings.get(${key})?.(); } });`;
+    return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
   }).join("\n");
   const result = `"use strict";\n${getters}\n${body}`;
   // Top-level await can't run as CommonJS.
@@ -1647,6 +1646,9 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
     }
   };
   self.cycleBindings = new Map();
+  // Any write refreshes every converted module's copies: a module can re-export
+  // another module's binding, which its own setters never see change.
+  self.refreshCycleBindings = () => { for (const refresh of self.cycleBindings.values()) refresh(); };
   // A cycle only reaches modules scanned with it, so each new root scans once.
   const scanned = new Set();
   const scanCycles = async (root) => {
@@ -1983,13 +1985,13 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     const key = JSON.stringify(file);
     if (converted.has(file)) {
       // An ES module in a cycle keeps its own exports, default included, and
-      // they stay live: every write to one refreshes this module's copy.
+      // they stay live: every write to an export of a converted module
+      // refreshes every converted module's copies.
       const names = Object.keys(value).filter((name) => name === "default" || IDENTIFIER.test(name));
       return blobUrl(`const m = self.commonJsExports.get(${key});
 ${names.map((name, i) => `let _e${i} = m[${JSON.stringify(name)}];`).join("\n")}
 export { ${names.map((name, i) => `_e${i} as ${name}`).join(", ")} };
-const refresh = self.cycleBindings.get(${key});
-self.cycleBindings.set(${key}, () => { refresh?.(); ${names.map((name, i) => `_e${i} = m[${JSON.stringify(name)}];`).join(" ")} });`);
+self.cycleBindings.set(${key}, () => { ${names.map((name, i) => `_e${i} = m[${JSON.stringify(name)}];`).join(" ")} });`);
     }
     const names = value !== null && (typeof value === "object" || typeof value === "function")
       ? Object.keys(value).filter((name) => IDENTIFIER.test(name) && name !== "default")

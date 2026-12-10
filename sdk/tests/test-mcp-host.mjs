@@ -324,8 +324,11 @@ const requireCycle = (file) => {
 };
 const a = requireCycle("/a.js");
 const b = requireCycle("/b.js");
+let refreshes = 0;
+npmContext.self.refreshCycleBindings = () => { refreshes += 1; };
 a.bump();
 assert.equal(a.counter, 1, "an exported let is live");
+assert.ok(refreshes > 0, "a write to an export refreshes the ES module copies of every converted module");
 assert.equal(a.check(), "B_INIT=helper-from-a@b.js LATE=default-a/1", "a hoisted function exists before its module runs, as in Node");
 assert.equal(b.Method.GET, "get", "an exported var is written through exports");
 assert.equal(b.meta, "/b.js", "import.meta names the file");
