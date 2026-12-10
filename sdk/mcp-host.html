@@ -606,14 +606,50 @@ const loadSucrase = () => loadPinned([
 // The CommonJS form of an ES module in an import cycle (see "Import cycles" in
 // start), or null if it can't run as one. `imports` maps each static specifier
 // to the file it resolved to. sucrase errors are thrown.
+// A default-exported function declaration that starts at index (after
+// "default"), skipping whitespace and comments: where its keywords end and
+// its name, or null when the export is something else.
+function defaultFunctionDeclaration(code, index) {
+  const skip = () => {
+    for (;;) {
+      const gap = code.slice(index).match(/^(\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)/);
+      if (!gap) return;
+      index += gap[0].length;
+    }
+  };
+  const word = (text) => {
+    skip();
+    if (!code.startsWith(text, index) || /[\w$]/.test(code[index + text.length] ?? "")) return false;
+    index += text.length;
+    return true;
+  };
+  const start = index;
+  if (!word("async")) index = start;
+  if (!word("function")) return null;
+  let keywordsEnd = index;
+  skip();
+  const generator = code[index] === "*";
+  if (generator) { index += 1; keywordsEnd = index; skip(); }
+  const name = code.slice(index).match(/^[A-Za-z_$][\w$]*/)?.[0] ?? null;
+  if (!name) skip();
+  return name || code[index] === "(" ? { keywordsEnd, name, generator } : null;
+}
+
 function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
-  // An anonymous default function is hoisted like any declaration, but sucrase
-  // assigns it where it stands, so it gets a name to hoist under.
-  const anonymousDefault = lexer.parse(code)[1].find((entry) => entry.n === "default" && !entry.ln &&
-    /^\s+(async\s+)?function\b\s*(\*\s*)?\(/.test(code.slice(entry.e)));
-  if (anonymousDefault) {
-    const at = anonymousDefault.e + code.slice(anonymousDefault.e).indexOf("(");
-    code = `${code.slice(0, at)} __fxDefault${code.slice(at)}`;
+  // A default-exported function is hoisted like any declaration, but sucrase
+  // assigns an anonymous or generator one where it stands. Such a function
+  // becomes a plain declaration under a name, exported at the end.
+  const hoisted = new Set();
+  let anonymous = false;
+  const defaultExport = lexer.parse(code)[1].find((entry) => entry.n === "default");
+  const declaration = defaultExport ? defaultFunctionDeclaration(code, defaultExport.e) : null;
+  const exportStart = defaultExport ? code.lastIndexOf("export", defaultExport.s) : -1;
+  if (declaration && exportStart >= 0 && (!declaration.name || declaration.generator)) {
+    anonymous = !declaration.name;
+    const name = declaration.name ?? "__fxDefault";
+    hoisted.add(name);
+    code = code.slice(0, exportStart) + code.slice(defaultExport.e, declaration.keywordsEnd) +
+      (anonymous ? ` ${name}` : "") + code.slice(declaration.keywordsEnd) + `\nexport { ${name} as default };`;
   }
   const [entries, exports] = lexer.parse(code);
   let out = "";
@@ -643,10 +679,10 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
   const own = exports.filter((entry) => !(entry.ln && importText.some((text) => new RegExp(`(^|[^\\w$])${entry.ln.replace(/\$/g, "\\$")}($|[^\\w$])`).test(text))));
   const getters = own.map((entry, i) => {
-    const local = entry.ln && IDENTIFIER.test(entry.ln) && declares(entry.ln) ? entry.ln : null;
+    const local = entry.ln && IDENTIFIER.test(entry.ln) && (hoisted.has(entry.ln) || declares(entry.ln)) ? entry.ln : null;
     return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
   }).join("\n");
-  const rename = anonymousDefault ? `\nObject.defineProperty(__fxDefault, "name", { value: "default" });` : "";
+  const rename = anonymous ? `\nObject.defineProperty(__fxDefault, "name", { value: "default" });` : "";
   const result = `"use strict";${rename}\n${getters}\n${body}`;
   // Top-level await can't run as CommonJS.
   try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }

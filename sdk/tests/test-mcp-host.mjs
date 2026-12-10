@@ -309,7 +309,7 @@ await lexer.init;
 const toCommonJs = vm.runInContext("cycleModuleToCommonJs", npmContext);
 const sources = {
   "/a.js": 'import { fromB, readLate } from "./b.js";\nexport function helper() { return "helper-from-a"; }\nexport let counter = 0;\nexport function bump() { counter += 1; }\nexport default "default-a";\nexport const check = () => `B_INIT=${fromB} LATE=${readLate()}`;',
-  "/d.js": 'import { fromD } from "./e.js";\nexport default function () { return "d-default"; }\nexport const seen = () => fromD;',
+  "/d.js": 'import { fromD } from "./e.js";\nexport default function /* hoisted */ () { return "d-default"; }\nexport const seen = () => fromD;',
   "/e.js": 'import run from "./d.js";\nexport const fromD = run();',
   "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
 };
@@ -337,6 +337,14 @@ assert.equal(b.meta, "/b.js", "import.meta names the file");
 const d = requireCycle("/d.js");
 assert.equal(d.seen(), "d-default", "an anonymous default function is hoisted, as in Node");
 assert.equal(d.default.name, "default", "an anonymous default function keeps the name default");
+for (const source of ['export default async /* a */ function // b\n* /* c */ () { yield 1; }', 'export default function* named() { yield 1; }']) {
+  const form = toCommonJs(`import "./a.js";\n${source}`, { file: "/f.js", imports: resolved, lexer, sucrase });
+  const module = { exports: {} };
+  let during;
+  vm.runInContext(`(function (exports, require, module) {${form.code}\n})`, npmContext)(module.exports, () => { during = typeof module.exports.default; return {}; }, module);
+  assert.equal(during, "function", `a generator default is hoisted while its imports load: ${source}`);
+  assert.equal(typeof module.exports.default, "function", `a generator default stays exported: ${source}`);
+}
 assert.equal(toCommonJs('import "./a.js";\nawait 1;\nexport const x = 1;', { file: "/c.js", imports: resolved, lexer, sucrase }), null, "top-level await stays an ES module");
 
 const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);
