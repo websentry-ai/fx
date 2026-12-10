@@ -18,6 +18,7 @@ const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_runtime = @import("../mcp/mcp_runtime.zig");
 const mcp_health = @import("../mcp/health.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -507,7 +508,11 @@ pub fn Runtime(comptime App: type) type {
             loaded = .{};
 
             if (app.requested_resume == null) {
-                const welcome_message = try deps.welcome_message(app.alloc);
+                const help_kept = if (comptime @hasDecl(App, "slashRegistry"))
+                    command_specs.registryHasKind(app.slashRegistry(), .help)
+                else
+                    true;
+                const welcome_message = if (help_kept) try deps.welcome_message(app.alloc) else try ui_render.welcomeMessageFor(app.alloc, false);
                 defer app.alloc.free(welcome_message);
                 var welcome_preview_buf: [96]u8 = undefined;
                 const welcome_preview = debug_trace.terminalPreview(welcome_preview_buf[0..], welcome_message);

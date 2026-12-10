@@ -1420,7 +1420,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                     } else if (cycleModelMenuProvider(app, 1) or cycleSkillsMenuSource(app, 1)) {
                         app.shell.render_requests.request(.footer);
-                    } else if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
+                    } else if (app.input_runtime.picker.bareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, max_input_len)) == .limit_exceeded) {
@@ -1516,7 +1516,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
-                    if (picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) {
+                    if (app.input_runtime.picker.bareModelCommandAtCursor(&app.input_runtime.edit_state)) {
                         try openModelBrowseCatalog(app);
                         return;
                     }
@@ -2305,6 +2305,8 @@ pub fn Runtime(comptime App: type) type {
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
         /// borrowing a composer they are already using.
         fn modelPickerShortcutBlocked(app: *App) bool {
+            // A host that hides /model also hides the Ctrl+P catalog that does the same thing.
+            if (!app.input_runtime.picker.model_command) return true;
             if (settingsMenuActive(app) or helpMenuActive(app) or
                 skillsMenuActive(app) or sessionMenuActive(app) or mcpMenuActive(app)) return true;
             if (comptime @hasField(App, "auth")) {
@@ -2770,6 +2772,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resolveExplicitModelSelection(app: *App, input: []const u8) ExplicitModelSelectionParse {
+            if (!app.input_runtime.picker.model_command) return .none;
             return switch (parseExplicitModelSelection(input)) {
                 .selection => |selection| validateExplicitModelSelection(selection, model_capabilities.resolveForApp(App, app, selection.model)),
                 .none => .none,
@@ -2930,7 +2933,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn cycleHelpMenuCategory(app: *App, delta: i32) bool {
-            return app.input_runtime.help_menu.cycleCategory(delta);
+            return app.input_runtime.help_menu.cycleCategory(app.slashRegistry(), delta);
         }
 
         fn expireEscClearArm(app: *App, now: i64) void {

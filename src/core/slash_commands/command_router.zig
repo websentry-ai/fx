@@ -568,6 +568,23 @@ test "route sends original command string to unknown handler" {
     try std.testing.expect(ctx.payload.ptr == cmd.ptr);
 }
 
+test "route treats a command the host did not keep as unknown" {
+    var storage: [testSlashRegistry().commands.len]command_specs.SlashSpec = undefined;
+    const kept = command_specs.keptSlashRegistry(testSlashRegistry(), "help,copy", &storage);
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.copy_last = recordCopy;
+    handlers.unknown = recordUnknown;
+
+    try route(kept, &handlers, "/login");
+    try std.testing.expectEqualStrings("unknown", ctx.called);
+    try std.testing.expectEqualStrings("/login", ctx.payload);
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(kept, "/credits"));
+
+    try route(kept, &handlers, "/copy");
+    try std.testing.expectEqualStrings("copy", ctx.called);
+}
+
 test "route propagates callback errors" {
     var ctx: TestContext = .{};
     var handlers = testHandlers(&ctx);

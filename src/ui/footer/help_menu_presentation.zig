@@ -136,14 +136,39 @@ fn bodyRowAt(projection: HelpMenuProjection, layout: Layout, target: u16) BodyRo
     return .none;
 }
 
+const max_help_tabs = std.meta.fields(command_specs.SlashPresentationCategory).len + 1;
+
+/// The tabs to draw: "All", then each category that has a command in this registry.
+const HelpTabs = struct {
+    items: [max_help_tabs]?command_specs.SlashPresentationCategory = undefined,
+    len: usize = 0,
+
+    fn of(registry: command_specs.SlashRegistry) HelpTabs {
+        var tabs: HelpTabs = .{};
+        tabs.items[0] = null;
+        tabs.len = 1;
+        for (std.meta.tags(command_specs.SlashPresentationCategory)) |category| {
+            if (!command_specs.helpCategoryVisible(registry, category)) continue;
+            tabs.items[tabs.len] = category;
+            tabs.len += 1;
+        }
+        return tabs;
+    }
+
+    fn indexOf(self: *const HelpTabs, category: ?command_specs.SlashPresentationCategory) usize {
+        for (self.items[0..self.len], 0..) |item, index| {
+            if (item == category) return index;
+        }
+        return self.len;
+    }
+};
+
 fn composeHeaderRow(alloc: Allocator, projection: HelpMenuProjection, width: u16) !std.ArrayList(u8) {
+    const tabs = HelpTabs.of(projection.registry);
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(alloc);
     try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
-    try wide.appendSlice(alloc, "  ");
-    try appendCategoryTab(alloc, &wide, null, projection.category == null);
-    inline for (std.meta.fields(command_specs.SlashPresentationCategory)) |field| {
-        const category: command_specs.SlashPresentationCategory = @enumFromInt(field.value);
+    for (tabs.items[0..tabs.len]) |category| {
         try wide.appendSlice(alloc, "  ");
         try appendCategoryTab(alloc, &wide, category, projection.category == category);
     }
@@ -151,16 +176,14 @@ fn composeHeaderRow(alloc: Allocator, projection: HelpMenuProjection, width: u16
         return cloneClippedRow(alloc, wide.items, width);
     }
 
-    const category_count = std.meta.fields(command_specs.SlashPresentationCategory).len + 1;
-    const active_index = helpCategoryIndex(projection.category);
+    const active_index = tabs.indexOf(projection.category);
     var packed_row: std.ArrayList(u8) = .empty;
     defer packed_row.deinit(alloc);
-    var prefix_count = category_count - 1;
+    var prefix_count = tabs.len - 1;
     while (prefix_count > 0) : (prefix_count -= 1) {
         packed_row.clearRetainingCapacity();
         try appendHeaderTitle(alloc, &packed_row, projection.filteredItemCount());
-        for (0..prefix_count) |index| {
-            const category = helpCategoryAt(index);
+        for (tabs.items[0..prefix_count], 0..) |category, index| {
             try packed_row.appendSlice(alloc, "  ");
             try appendCategoryTab(alloc, &packed_row, category, active_index == index);
         }
@@ -189,15 +212,6 @@ fn composeHeaderRow(alloc: Allocator, projection: HelpMenuProjection, width: u16
     compact.clearRetainingCapacity();
     try appendCategoryTab(alloc, &compact, projection.category, true);
     return cloneClippedRow(alloc, compact.items, width);
-}
-
-fn helpCategoryAt(index: usize) ?command_specs.SlashPresentationCategory {
-    if (index == 0) return null;
-    return @enumFromInt(index - 1);
-}
-
-fn helpCategoryIndex(category: ?command_specs.SlashPresentationCategory) usize {
-    return if (category) |value| @intFromEnum(value) + 1 else 0;
 }
 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {
@@ -273,6 +287,28 @@ fn composeEmptyRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     try row_text.appendSingleLineEllipsized(alloc, &row, "No commands found.", width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+test "help menu hides tabs for categories with no commands" {
+    const alloc = std.testing.allocator;
+    const projection: render_input.HelpMenuProjection = .{
+        .active = true,
+        .registry = help_menu_test_registry,
+    };
+    var header = try composeHelpMenuRow(alloc, projection, 0, 200, 8);
+    defer header.deinit(alloc);
+    var grid = try vt_emulator.Grid.init(alloc, 200, 1);
+    defer grid.deinit();
+    try grid.feed(header.items);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try grid.rowTextTrimmed(1, &text);
+    try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
+    try std.testing.expect(std.mem.find(u8, text.items, "Media") != null);
+    for ([_][]const u8{ "Session", "Account", "Model", "Appearance", "Security", "Workspace", "Agents", "Extensions", "Product", "…" }) |hidden| {
+        try std.testing.expect(std.mem.find(u8, text.items, hidden) == null);
+    }
 }
 
 fn cloneClippedRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
@@ -420,6 +456,9 @@ test "help menu packs more filters while preserving a far active filter in the V
             .presentation_category = .general,
         };
     }
+    // Every category holds a command, so every tab shows and the row has to pack.
+    const categories = std.meta.tags(command_specs.SlashPresentationCategory);
+    for (categories, 0..) |category, index| specs[index].presentation_category = category;
     specs[specs.len - 1].presentation_category = .product;
     const registry = command_specs.SlashRegistry{ .commands = &specs };
 
