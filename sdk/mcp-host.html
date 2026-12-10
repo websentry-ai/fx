@@ -1948,6 +1948,26 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     if (!prepared.has(file)) prepared.set(file, Promise.resolve().then(() => prepare(file, readModule(file), [...chain, file])));
     return prepared.get(file);
   };
+  // As in Node, an ES import of CommonJS takes module.exports as its default,
+  // even when it is marked __esModule, so a converted import sees it that way.
+  const commonJsViews = new WeakMap();
+  const commonJsForConverted = (value) => {
+    if ((typeof value !== "object" && typeof value !== "function") || value === null) return { __esModule: true, default: value };
+    if (!commonJsViews.has(value)) {
+      commonJsViews.set(value, new Proxy(Object.create(null), {
+        get: (_, key) => key === "__esModule" ? true : key === "default" ? value : value[key],
+        has: (_, key) => key === "__esModule" || key === "default" || key in value,
+        ownKeys: () => [...new Set(["__esModule", "default", ...Reflect.ownKeys(value)])],
+        getOwnPropertyDescriptor: (_, key) => {
+          if (key === "__esModule") return { configurable: true, enumerable: false, value: true };
+          if (key === "default") return { configurable: true, enumerable: true, value };
+          const own = Reflect.getOwnPropertyDescriptor(value, key);
+          return own && { configurable: true, enumerable: own.enumerable, value: value[key] };
+        },
+      }));
+    }
+    return commonJsViews.get(value);
+  };
   const createRequire = (from) => {
     const require = (id) => {
       if (typeof id !== "string") throw new TypeError("The \"id\" argument must be of type string");
@@ -1966,7 +1986,10 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
         cache[key] ??= { id: key, filename: key, loaded: true, exports: JSON.parse(fs.readFileSync(key, "utf8")) };
         return cache[key].exports;
       }
-      if (target.file && isCommonJs(target.file)) return runCommonJs(target.file, from);
+      if (target.file && isCommonJs(target.file)) {
+        const value = runCommonJs(target.file, from);
+        return converted.has(from) && !converted.has(target.file) ? commonJsForConverted(value) : value;
+      }
       const loaded = namespaces.get(key);
       if (!loaded || !("ns" in loaded)) throw Object.assign(new Error(`require("${id}") was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
       if (target.url) return interop(loaded.ns);
