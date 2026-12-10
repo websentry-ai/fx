@@ -654,14 +654,14 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   const [entries, exports] = lexer.parse(code);
   let out = "";
   let cursor = 0;
-  const importText = [];
+  const importedLocals = new Set();
   for (const entry of entries) {
     if (entry.d === -2) {
       out += code.slice(cursor, entry.s) +
         `({ url: ${JSON.stringify(`file://${file}`)}, filename: ${JSON.stringify(file)}, dirname: ${JSON.stringify(file.slice(0, file.lastIndexOf("/")) || "/")} })`;
       cursor = entry.e;
     } else if (entry.d === -1 && entry.n !== undefined) {
-      importText.push(code.slice(entry.ss, entry.se));
+      for (const name of importBindings(code.slice(entry.ss, entry.s - 1))) importedLocals.add(name);
       // Each import names the file it resolved to as an ES module, so require
       // never picks a package's CommonJS build instead.
       if (imports.has(entry.n)) {
@@ -677,7 +677,7 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   // the value and refreshes ES modules outside the cycle. A hoisted function
   // or a class reads its own binding until sucrase's `exports.x = x` runs.
   const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
-  const own = exports.filter((entry) => !(entry.ln && importText.some((text) => new RegExp(`(^|[^\\w$])${entry.ln.replace(/\$/g, "\\$")}($|[^\\w$])`).test(text))));
+  const own = exports.filter((entry) => !(entry.ln && importedLocals.has(entry.ln)));
   const getters = own.map((entry, i) => {
     const local = entry.ln && IDENTIFIER.test(entry.ln) && (hoisted.has(entry.ln) || declares(entry.ln)) ? entry.ln : null;
     return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
@@ -687,6 +687,20 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   // Top-level await can't run as CommonJS.
   try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }
   return { code: result };
+}
+
+// The local names an import binds, from its text before the specifier:
+// d, * as ns, { a, b as c }.
+function importBindings(clause) {
+  const match = /^\s*import\s+([\s\S]*?)\s*from\s*$/.exec(clause.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " "));
+  if (!match) return [];
+  const names = [];
+  const rest = match[1].replace(/\{([^}]*)\}/, (_, inner) => {
+    for (const part of inner.split(",")) names.push(part.trim().split(/\s+as\s+/).at(-1).trim());
+    return "";
+  });
+  for (const part of rest.split(",")) names.push(part.trim().replace(/^\*\s*as\s+/, ""));
+  return names.filter((name) => IDENTIFIER.test(name));
 }
 
 // Tarjan's strongly connected components of an import graph (file -> Set of
