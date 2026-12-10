@@ -753,6 +753,28 @@ function cyclesOf(graph) {
   return cycles;
 }
 
+// Node's timers return a Timeout that servers call unref() or refresh() on; a
+// worker's return a number. These wrap the worker's, and clear either kind.
+function nodeTimers(scope) {
+  for (const [set, clear] of [["setTimeout", "clearTimeout"], ["setInterval", "clearInterval"]]) {
+    const nativeSet = scope[set].bind(scope);
+    const nativeClear = scope[clear].bind(scope);
+    scope[set] = (callback, delay, ...args) => {
+      let referenced = true;
+      return {
+        id: nativeSet(callback, delay, ...args),
+        ref() { referenced = true; return this; },
+        unref() { referenced = false; return this; },
+        hasRef: () => referenced,
+        refresh() { nativeClear(this.id); this.id = nativeSet(callback, delay, ...args); return this; },
+        close() { nativeClear(this.id); return this; },
+        [Symbol.toPrimitive]() { return Number(this.id); },
+      };
+    };
+    scope[clear] = (timer) => nativeClear(timer !== null && typeof timer === "object" ? timer.id : timer);
+  }
+}
+
 async function start({ pkg, version, env, args }) {
   const envEntries = env && typeof env === "object" && !Array.isArray(env) ? Object.entries(env) : null;
   if (
@@ -870,6 +892,7 @@ async function start({ pkg, version, env, args }) {
       if (immediate != null) immediates.delete(typeof immediate === "object" ? immediate.id : Number(immediate));
     };
   }
+  nodeTimers(globalThis);
   proc.env = { ...env };
   // esm.sh's process reports no Node version and leaves some calls out. Its
   // version and versions are getters, so they are redefined, not assigned.

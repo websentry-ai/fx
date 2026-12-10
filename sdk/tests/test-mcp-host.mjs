@@ -369,6 +369,35 @@ assert.equal(traced.traceSync((x) => x * 2, {}, undefined, 21), 42);
 assert.equal(await traced.tracePromise(async () => "done", {}), "done");
 assert.ok(vm.runInContext("BUILTINS", context).has("diagnostics_channel"), "newer builtins resolve as Node modules");
 
+// A worker's timers return numbers; servers such as server-memory call unref() on theirs.
+const timerScope = {
+  setTimeout: (...args) => +setTimeout(...args), clearTimeout: (id) => clearTimeout(id),
+  setInterval: (...args) => +setInterval(...args), clearInterval: (id) => clearInterval(id),
+};
+vm.runInContext("nodeTimers", context)(timerScope);
+let ticks = 0;
+const heartbeat = timerScope.setInterval(() => { ticks += 1; }, 5);
+assert.equal(heartbeat.unref(), heartbeat, "unref() returns the timer, as in Node");
+assert.equal(heartbeat.hasRef(), false);
+assert.equal(heartbeat.ref().hasRef(), true);
+await new Promise((resolve) => setTimeout(resolve, 30));
+timerScope.clearInterval(heartbeat);
+const ticked = ticks;
+assert.ok(ticked > 0, "the interval runs");
+await new Promise((resolve) => setTimeout(resolve, 20));
+assert.equal(ticks, ticked, "clearInterval takes the timer object");
+let fired = 0;
+const once = timerScope.setTimeout(() => { fired += 1; }, 10);
+assert.equal(typeof +once, "number", "a timer still converts to its id");
+timerScope.clearTimeout(+once);
+await new Promise((resolve) => setTimeout(resolve, 20));
+assert.equal(fired, 0, "clearTimeout takes the id too");
+const refreshed = timerScope.setTimeout(() => { fired += 1; }, 10);
+await new Promise((resolve) => setTimeout(resolve, 20));
+refreshed.refresh();
+await new Promise((resolve) => setTimeout(resolve, 20));
+assert.equal(fired, 2, "refresh() starts the timer again");
+
 const relaySource = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)?.[1];
 assert.ok(relaySource, "MCP relay source is present");
 const topLevelWindow = { origin: "https://example.com" };
