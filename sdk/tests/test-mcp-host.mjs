@@ -248,6 +248,46 @@ assert.equal(interop(mixed), mixed);
 const noDefault = { named: 3 };
 assert.equal(interop(noDefault), noDefault);
 
+// The host's own pinned packages load from memory: relative files, the other
+// pinned packages and JSON resolve, and a name in `unused` throws when used.
+function tarball(files) {
+  const blocks = Object.entries(files).map(([name, contents]) => tarEntry(`package/${name}`, contents).subarray(0, -512));
+  const tar = new Uint8Array(blocks.reduce((size, block) => size + block.length, 1024));
+  let offset = 0;
+  for (const block of blocks) { tar.set(block, offset); offset += block.length; }
+  return gzipSync(tar);
+}
+const pinned = {
+  "https://registry.example/one.tgz": tarball({
+    "package.json": JSON.stringify({ main: "lib/main.js" }),
+    "lib/main.js": 'const helper = require("./helper"); const two = require("two"); const meta = require("../package.json"); const left = require("left-out"); module.exports = { value: helper.value + two.value, main: meta.main, left };',
+    "lib/helper.js": "exports.value = 40;",
+  }),
+  "https://registry.example/two.tgz": tarball({ "package.json": "{}", "index.js": "exports.value = 2;" }),
+};
+const sri = async (bytes) => `sha512-${Buffer.from(await webcrypto.subtle.digest("SHA-512", bytes)).toString("base64")}`;
+const pinnedContext = vm.createContext({
+  Blob, DecompressionStream, Map, Set, TextDecoder, TextEncoder, Uint8Array, URL, Proxy, JSON,
+  crypto: webcrypto,
+  fetch: async (url, init) => {
+    assert.equal(init?.integrity, await sri(pinned[url]), "pinned tarballs are fetched with their integrity");
+    return new Response(pinned[url]);
+  },
+  self: {},
+});
+vm.runInContext(workerSource, pinnedContext);
+const one = await vm.runInContext("loadPinned", pinnedContext)([
+  { name: "one", tarball: "https://registry.example/one.tgz", integrity: await sri(pinned["https://registry.example/one.tgz"]) },
+  { name: "two", tarball: "https://registry.example/two.tgz", integrity: await sri(pinned["https://registry.example/two.tgz"]) },
+], "one", ["left-out"]);
+assert.equal(one.value, 42);
+assert.equal(one.main, "lib/main.js");
+assert.equal(one.left.__esModule, undefined, "an unused package looks like CommonJS");
+assert.throws(() => one.left.anything, /one called left-out, which the host leaves out/);
+for (const name of ["SEMVER", "SUCRASE", "TS_INTERFACE_CHECKER"]) {
+  assert.match(vm.runInContext(`${name}_INTEGRITY`, context), /^sha512-/, `${name} is pinned by hash`);
+}
+
 const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);
 const seen = [];
 diagnostics.subscribe("fx:test", (message, name) => seen.push([message, name]));
