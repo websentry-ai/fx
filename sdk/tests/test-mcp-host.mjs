@@ -397,6 +397,13 @@ await new Promise((resolve) => setTimeout(resolve, 20));
 refreshed.refresh();
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.equal(fired, 2, "refresh() starts the timer again");
+const pending = timerScope.setTimeout(() => { fired += 1; }, 10);
+const pendingId = +pending;
+pending.refresh();
+assert.equal(+pending, pendingId, "refresh() keeps the timer's number, as in Node");
+timerScope.clearTimeout(pendingId);
+await new Promise((resolve) => setTimeout(resolve, 20));
+assert.equal(fired, 2, "clearing by the number from before refresh() stops the refreshed timer");
 
 const relaySource = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)?.[1];
 assert.ok(relaySource, "MCP relay source is present");
