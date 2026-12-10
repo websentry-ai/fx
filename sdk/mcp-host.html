@@ -603,6 +603,84 @@ const loadSucrase = () => loadPinned([
   { name: "ts-interface-checker", tarball: TS_INTERFACE_CHECKER_TARBALL, integrity: TS_INTERFACE_CHECKER_INTEGRITY },
 ], "sucrase", ["@jridgewell/gen-mapping", "lines-and-columns"]);
 
+// The CommonJS form of an ES module in an import cycle (see "Import cycles" in
+// start), or null if it can't run as one. `imports` maps each static specifier
+// to the file it resolved to. sucrase errors are thrown.
+function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
+  const [entries, exports] = lexer.parse(code);
+  let out = "";
+  let cursor = 0;
+  const importText = [];
+  for (const entry of entries) {
+    if (entry.d === -2) {
+      out += code.slice(cursor, entry.s) +
+        `({ url: ${JSON.stringify(`file://${file}`)}, filename: ${JSON.stringify(file)}, dirname: ${JSON.stringify(file.slice(0, file.lastIndexOf("/")) || "/")} })`;
+      cursor = entry.e;
+    } else if (entry.d === -1 && entry.n !== undefined) {
+      importText.push(code.slice(entry.ss, entry.se));
+      // Each import names the file it resolved to as an ES module, so require
+      // never picks a package's CommonJS build instead.
+      if (imports.has(entry.n)) {
+        out += code.slice(cursor, entry.s - 1) + JSON.stringify(imports.get(entry.n));
+        cursor = entry.e + 1;
+      }
+    }
+  }
+  out += code.slice(cursor);
+  const body = sucrase.transform(out, { transforms: ["imports"], keepUnusedImports: true, preserveDynamicImport: true, disableESTransforms: true, production: true }).code;
+  // Each export is a property from the start, as an import of it would see.
+  // sucrase writes exported variables only to `exports`, so the setter keeps
+  // the value and refreshes ES modules outside the cycle. A hoisted function
+  // or a class reads its own binding until sucrase's `exports.x = x` runs.
+  const key = JSON.stringify(file);
+  const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
+  const own = exports.filter((entry) => !(entry.ln && importText.some((text) => new RegExp(`(^|[^\\w$])${entry.ln.replace(/\$/g, "\\$")}($|[^\\w$])`).test(text))));
+  const getters = own.map((entry, i) => {
+    const local = entry.ln && IDENTIFIER.test(entry.ln) && declares(entry.ln) ? entry.ln : null;
+    return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.cycleBindings.get(${key})?.(); } });`;
+  }).join("\n");
+  const result = `"use strict";\n${getters}\n${body}`;
+  // Top-level await can't run as CommonJS.
+  try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }
+  return { code: result };
+}
+
+// Tarjan's strongly connected components of an import graph (file -> Set of
+// files): each cycle's files.
+function cyclesOf(graph) {
+  const index = new Map();
+  const low = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const cycles = [];
+  let next = 0;
+  for (const root of graph.keys()) {
+    if (index.has(root)) continue;
+    const work = [[root, [...graph.get(root)]]];
+    index.set(root, next); low.set(root, next++); stack.push(root); onStack.add(root);
+    while (work.length) {
+      const [file, edges] = work.at(-1);
+      if (edges.length) {
+        const to = edges.pop();
+        if (!graph.has(to)) continue;
+        if (!index.has(to)) {
+          index.set(to, next); low.set(to, next++); stack.push(to); onStack.add(to);
+          work.push([to, [...graph.get(to)]]);
+        } else if (onStack.has(to)) low.set(file, Math.min(low.get(file), index.get(to)));
+        continue;
+      }
+      work.pop();
+      if (work.length) low.set(work.at(-1)[0], Math.min(low.get(work.at(-1)[0]), low.get(file)));
+      if (low.get(file) !== index.get(file)) continue;
+      const members = [];
+      let member;
+      do { member = stack.pop(); onStack.delete(member); members.push(member); } while (member !== file);
+      if (members.length > 1 || graph.get(file).has(file)) cycles.push(members);
+    }
+  }
+  return cycles;
+}
+
 async function start({ pkg, version, env, args }) {
   const envEntries = env && typeof env === "object" && !Array.isArray(env) ? Object.entries(env) : null;
   if (
@@ -1561,85 +1639,14 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
   let sucrase;
   // The CommonJS form of an ES module in a cycle, or null if it can't run as one.
   const toCommonJs = async (file, imports) => {
-    const code = readModule(file);
-    const [entries, exports] = lexer.parse(code);
-    let out = "";
-    let cursor = 0;
-    const importText = [];
-    for (const entry of entries) {
-      if (entry.d === -2) {
-        out += code.slice(cursor, entry.s) +
-          `({ url: ${JSON.stringify(`file://${file}`)}, filename: ${JSON.stringify(file)}, dirname: ${JSON.stringify(path.dirname(file))} })`;
-        cursor = entry.e;
-      } else if (entry.d === -1 && entry.n !== undefined) {
-        importText.push(code.slice(entry.ss, entry.se));
-        // Each import names the file it resolved to as an ES module, so require
-        // never picks a package's CommonJS build instead.
-        if (imports.has(entry.n)) {
-          out += code.slice(cursor, entry.s - 1) + JSON.stringify(imports.get(entry.n));
-          cursor = entry.e + 1;
-        }
-      }
-    }
-    out += code.slice(cursor);
-    let body;
     try {
-      body = (await (sucrase ??= loadSucrase())).transform(out, { transforms: ["imports"], keepUnusedImports: true, preserveDynamicImport: true, disableESTransforms: true, production: true }).code;
+      return cycleModuleToCommonJs(readModule(file), { file, imports, lexer, sucrase: await (sucrase ??= loadSucrase()) });
     } catch (error) {
       console.warn(`fx-mcp-host: ${file} is in an import cycle and could not become CommonJS: ${error?.message ?? error}`);
       return null;
     }
-    // Each export is a property from the start, as an import of it would see.
-    // sucrase writes exported variables only to `exports`, so the setter keeps
-    // the value and refreshes ES modules outside the cycle. A hoisted function
-    // or a class reads its own binding until sucrase's `exports.x = x` runs.
-    const key = JSON.stringify(file);
-    const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
-    const own = exports.filter((entry) => !(entry.ln && importText.some((text) => new RegExp(`(^|[^\\w$])${entry.ln.replace(/\$/g, "\\$")}($|[^\\w$])`).test(text))));
-    const getters = own.map((entry, i) => {
-      const local = entry.ln && IDENTIFIER.test(entry.ln) && declares(entry.ln) ? entry.ln : null;
-      return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.cycleBindings.get(${key})?.(); } });`;
-    }).join("\n");
-    const result = `"use strict";\n${getters}\n${body}`;
-    // Top-level await can't run as CommonJS.
-    try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }
-    return { code: result };
   };
   self.cycleBindings = new Map();
-  // Tarjan's strongly connected components over the scanned graph.
-  const cyclesOf = (graph) => {
-    const index = new Map();
-    const low = new Map();
-    const stack = [];
-    const onStack = new Set();
-    const cycles = [];
-    let next = 0;
-    for (const root of graph.keys()) {
-      if (index.has(root)) continue;
-      const work = [[root, [...graph.get(root)]]];
-      index.set(root, next); low.set(root, next++); stack.push(root); onStack.add(root);
-      while (work.length) {
-        const [file, edges] = work.at(-1);
-        if (edges.length) {
-          const to = edges.pop();
-          if (!graph.has(to)) continue;
-          if (!index.has(to)) {
-            index.set(to, next); low.set(to, next++); stack.push(to); onStack.add(to);
-            work.push([to, [...graph.get(to)]]);
-          } else if (onStack.has(to)) low.set(file, Math.min(low.get(file), index.get(to)));
-          continue;
-        }
-        work.pop();
-        if (work.length) low.set(work.at(-1)[0], Math.min(low.get(work.at(-1)[0]), low.get(file)));
-        if (low.get(file) !== index.get(file)) continue;
-        const members = [];
-        let member;
-        do { member = stack.pop(); onStack.delete(member); members.push(member); } while (member !== file);
-        if (members.length > 1 || graph.get(file).has(file)) cycles.push(members);
-      }
-    }
-    return cycles;
-  };
   // A cycle only reaches modules scanned with it, so each new root scans once.
   const scanned = new Set();
   const scanCycles = async (root) => {
