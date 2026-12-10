@@ -654,14 +654,15 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   const [entries, exports] = lexer.parse(code);
   let out = "";
   let cursor = 0;
-  const importedLocals = new Set();
+  const importedLocals = new Map();
   for (const entry of entries) {
     if (entry.d === -2) {
       out += code.slice(cursor, entry.s) +
         `({ url: ${JSON.stringify(`file://${file}`)}, filename: ${JSON.stringify(file)}, dirname: ${JSON.stringify(file.slice(0, file.lastIndexOf("/")) || "/")} })`;
       cursor = entry.e;
     } else if (entry.d === -1 && entry.n !== undefined) {
-      for (const name of importBindings(code.slice(entry.ss, entry.s - 1))) importedLocals.add(name);
+      const from = imports.get(entry.n) ?? entry.n;
+      for (const { local, imported } of importBindings(code.slice(entry.ss, entry.s - 1))) importedLocals.set(local, { from, imported });
       // Each import names the file it resolved to as an ES module, so require
       // never picks a package's CommonJS build instead.
       if (imports.has(entry.n)) {
@@ -677,8 +678,12 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   // the value and refreshes ES modules outside the cycle. A hoisted function
   // or a class reads its own binding until sucrase's `exports.x = x` runs.
   const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
-  const own = exports.filter((entry) => !(entry.ln && importedLocals.has(entry.ln)));
+  // A re-exported import reads the other module's export on each access, as
+  // Node's live binding does; sucrase's `exports.x = _m.x` copy is ignored.
+  const own = exports.filter((entry) => importedLocals.get(entry.ln)?.imported !== "*");
   const getters = own.map((entry, i) => {
+    const source = importedLocals.get(entry.ln);
+    if (source) return `Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => { const m = require(${JSON.stringify(source.from)}); return ${source.imported === "default" ? "m?.__esModule ? m.default : m" : `m?.[${JSON.stringify(source.imported)}]`}; }, set() { self.refreshCycleBindings?.(); } });`;
     const local = entry.ln && IDENTIFIER.test(entry.ln) && (hoisted.has(entry.ln) || declares(entry.ln)) ? entry.ln : null;
     return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
   }).join("\n");
@@ -689,18 +694,25 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
   return { code: result };
 }
 
-// The local names an import binds, from its text before the specifier:
-// d, * as ns, { a, b as c }.
+// What an import binds, from its text before the specifier: d, * as ns,
+// { a, b as c }. Each local name maps to the export it reads ("*" for all).
 function importBindings(clause) {
-  const match = /^\s*import\s+([\s\S]*?)\s*from\s*$/.exec(clause.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " "));
+  const match = /^\s*import\b\s*([\s\S]*?)\s*from\s*$/.exec(clause.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " "));
   if (!match) return [];
-  const names = [];
+  const bindings = [];
+  const unquote = (name) => name.replace(/^(["'])(.*)\1$/, "$2");
   const rest = match[1].replace(/\{([^}]*)\}/, (_, inner) => {
-    for (const part of inner.split(",")) names.push(part.trim().split(/\s+as\s+/).at(-1).trim());
+    for (const part of inner.split(",")) {
+      const [imported, local = imported] = part.trim().split(/\s+as\s+/).map((name) => name.trim());
+      if (imported) bindings.push({ local, imported: unquote(imported) });
+    }
     return "";
   });
-  for (const part of rest.split(",")) names.push(part.trim().replace(/^\*\s*as\s+/, ""));
-  return names.filter((name) => IDENTIFIER.test(name));
+  for (const part of rest.split(",")) {
+    const name = part.trim();
+    if (name) bindings.push(name.startsWith("*") ? { local: name.replace(/^\*\s*as\s+/, ""), imported: "*" } : { local: name, imported: "default" });
+  }
+  return bindings.filter((binding) => IDENTIFIER.test(binding.local));
 }
 
 // Tarjan's strongly connected components of an import graph (file -> Set of

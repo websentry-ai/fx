@@ -313,9 +313,11 @@ const sources = {
   "/e.js": 'import run from "./d.js";\nexport const fromD = run();',
   "/g.js": 'import { fromG } from "./h.js";\nexport function h() { return "local-h"; }\nexport const seenG = () => fromG;',
   "/h.js": 'import { h } from "./g.js";\nexport const fromG = h();',
+  "/p.js": 'import { later } from "./q.js";\nimport{later as again}from"./q.js";\nimport qd from "./q.js";\nexport { later, again as renamed, qd };',
+  "/q.js": 'import * as p from "./p.js";\nexport const later = "q-later";\nexport default "q-default";\nexport const readP = () => `${p.later}/${p.renamed}/${p.qd}`;',
   "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
 };
-const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"], ["./g.js", "/g.js"], ["./h.js", "/h.js"]]);
+const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"], ["./g.js", "/g.js"], ["./h.js", "/h.js"], ["./p.js", "/p.js"], ["./q.js", "/q.js"]]);
 const forms = Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, toCommonJs(code, { file, imports: resolved, lexer, sucrase })]));
 const cache = new Map();
 const requireCycle = (file) => {
@@ -340,6 +342,7 @@ const d = requireCycle("/d.js");
 assert.equal(d.seen(), "d-default", "an anonymous default function is hoisted, as in Node");
 assert.equal(d.default.name, "default", "an anonymous default function keeps the name default");
 assert.equal(requireCycle("/g.js").seenG(), "local-h", "a hoisted function named like an import's file is still hoisted");
+assert.equal(requireCycle("/q.js").readP(), "q-later/q-later/q-default", "a re-exported import stays live, as in Node");
 for (const source of ['export default async /* a */ function // b\n* /* c */ () { yield 1; }', 'export default function* named() { yield 1; }']) {
   const form = toCommonJs(`import "./a.js";\n${source}`, { file: "/f.js", imports: resolved, lexer, sucrase });
   const module = { exports: {} };
