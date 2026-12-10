@@ -288,6 +288,49 @@ for (const name of ["SEMVER", "SUCRASE", "TS_INTERFACE_CHECKER"]) {
   assert.match(vm.runInContext(`${name}_INTEGRITY`, context), /^sha512-/, `${name} is pinned by hash`);
 }
 
+// Import cycles: the cycles of an import graph, and the CommonJS form of their
+// ES modules, run here the way the worker requires them.
+const cyclesOf = vm.runInContext("cyclesOf", context);
+const graph = new Map([["/a", new Set(["/b"])], ["/b", new Set(["/a", "/c"])], ["/c", new Set(["/c"])], ["/d", new Set(["/a"])]]);
+assert.equal(JSON.stringify(cyclesOf(graph).map((members) => members.sort()).sort()), JSON.stringify([["/a", "/b"], ["/c"]]));
+const npmContext = vm.createContext({
+  Blob, DecompressionStream, Map, Set, TextDecoder, TextEncoder, Uint8Array, URL, Proxy, JSON, WebAssembly, Buffer, atob,
+  crypto: webcrypto,
+  fetch,
+  self: { cycleBindings: new Map() },
+});
+vm.runInContext(workerSource, npmContext);
+const pinnedPackage = (name, version, integrity) => ({ name, tarball: `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`, integrity });
+const [sucrase, lexer] = await Promise.all([
+  vm.runInContext("loadSucrase()", npmContext),
+  vm.runInContext("loadPinned", npmContext)([pinnedPackage("es-module-lexer", "1.7.0", "sha512-jEQoCwk8hyb2AZziIOLhDqpm5+2ww5uIE6lkO/6jcOCusfk6LhMHpXXfBLXTZ7Ydyt0j4VoUQv6uGNYbdW+kBA==")], "es-module-lexer"),
+]);
+await lexer.init;
+const toCommonJs = vm.runInContext("cycleModuleToCommonJs", npmContext);
+const sources = {
+  "/a.js": 'import { fromB, readLate } from "./b.js";\nexport function helper() { return "helper-from-a"; }\nexport let counter = 0;\nexport function bump() { counter += 1; }\nexport default "default-a";\nexport const check = () => `B_INIT=${fromB} LATE=${readLate()}`;',
+  "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
+};
+const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"]]);
+const forms = Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, toCommonJs(code, { file, imports: resolved, lexer, sucrase })]));
+const cache = new Map();
+const requireCycle = (file) => {
+  if (file === "node:path") return { basename: (name) => name.split("/").at(-1) };
+  if (cache.has(file)) return cache.get(file).exports;
+  const module = { exports: {} };
+  cache.set(file, module);
+  vm.runInContext(`(function (exports, require, module) {${forms[file].code}\n})`, npmContext)(module.exports, requireCycle, module);
+  return module.exports;
+};
+const a = requireCycle("/a.js");
+const b = requireCycle("/b.js");
+a.bump();
+assert.equal(a.counter, 1, "an exported let is live");
+assert.equal(a.check(), "B_INIT=helper-from-a@b.js LATE=default-a/1", "a hoisted function exists before its module runs, as in Node");
+assert.equal(b.Method.GET, "get", "an exported var is written through exports");
+assert.equal(b.meta, "/b.js", "import.meta names the file");
+assert.equal(toCommonJs('import "./a.js";\nawait 1;\nexport const x = 1;', { file: "/c.js", imports: resolved, lexer, sucrase }), null, "top-level await stays an ES module");
+
 const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);
 const seen = [];
 diagnostics.subscribe("fx:test", (message, name) => seen.push([message, name]));
