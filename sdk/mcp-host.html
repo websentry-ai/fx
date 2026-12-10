@@ -1633,12 +1633,15 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     }
     try { return !lexer.parse(readModule(file))[3]; } catch { return true; }
   };
+  // What require() of a "#" specifier maps to in the package's imports field.
+  const requireImport = (owner, id) => {
+    const [first, second] = owner.node ? [REQUIRE_CONDITIONS, NODE_CONDITIONS] : [BROWSER_REQUIRE_CONDITIONS, BROWSER_CONDITIONS];
+    try { return resolveImports(owner.manifest, id, first); } catch { return resolveImports(owner.manifest, id, second); }
+  };
   const resolveRequire = (from, id) => {
     const owner = ownerOf(from);
     if (id.startsWith("#")) {
-      let mapped;
-      const [first, second] = owner.node ? [REQUIRE_CONDITIONS, NODE_CONDITIONS] : [BROWSER_REQUIRE_CONDITIONS, BROWSER_CONDITIONS];
-      try { mapped = resolveImports(owner.manifest, id, first); } catch { mapped = resolveImports(owner.manifest, id, second); }
+      const mapped = requireImport(owner, id);
       if (!mapped.startsWith("./")) return resolveRequire(from, mapped);
       return swapFile(owner, packageFile(owner, mapped));
     }
@@ -1668,9 +1671,11 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
   };
   const prepareOne = async (from, id, chain) => {
     try {
-      if (!/^[./#]/.test(id)) {
-        const owner = ownerOf(from);
-        let target = bareTarget(owner, id);
+      const owner = ownerOf(from);
+      // A "#" import mapped to a package needs that package installed first, like a bare require.
+      const bare = id.startsWith("#") ? requireImport(owner, id) : id;
+      if (!/^[./#]/.test(bare)) {
+        let target = bareTarget(owner, bare);
         while (target.swap && !target.swap.startsWith(".")) target = bareTarget(owner, target.swap);
         if (target.name) await resolveDependency(owner, target.name);
       }
