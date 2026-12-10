@@ -309,9 +309,11 @@ await lexer.init;
 const toCommonJs = vm.runInContext("cycleModuleToCommonJs", npmContext);
 const sources = {
   "/a.js": 'import { fromB, readLate } from "./b.js";\nexport function helper() { return "helper-from-a"; }\nexport let counter = 0;\nexport function bump() { counter += 1; }\nexport default "default-a";\nexport const check = () => `B_INIT=${fromB} LATE=${readLate()}`;',
+  "/d.js": 'import { fromD } from "./e.js";\nexport default function () { return "d-default"; }\nexport const seen = () => fromD;',
+  "/e.js": 'import run from "./d.js";\nexport const fromD = run();',
   "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
 };
-const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"]]);
+const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"]]);
 const forms = Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, toCommonJs(code, { file, imports: resolved, lexer, sucrase })]));
 const cache = new Map();
 const requireCycle = (file) => {
@@ -332,6 +334,9 @@ assert.ok(refreshes > 0, "a write to an export refreshes the ES module copies of
 assert.equal(a.check(), "B_INIT=helper-from-a@b.js LATE=default-a/1", "a hoisted function exists before its module runs, as in Node");
 assert.equal(b.Method.GET, "get", "an exported var is written through exports");
 assert.equal(b.meta, "/b.js", "import.meta names the file");
+const d = requireCycle("/d.js");
+assert.equal(d.seen(), "d-default", "an anonymous default function is hoisted, as in Node");
+assert.equal(d.default.name, "default", "an anonymous default function keeps the name default");
 assert.equal(toCommonJs('import "./a.js";\nawait 1;\nexport const x = 1;', { file: "/c.js", imports: resolved, lexer, sucrase }), null, "top-level await stays an ES module");
 
 const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);

@@ -607,6 +607,14 @@ const loadSucrase = () => loadPinned([
 // start), or null if it can't run as one. `imports` maps each static specifier
 // to the file it resolved to. sucrase errors are thrown.
 function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
+  // An anonymous default function is hoisted like any declaration, but sucrase
+  // assigns it where it stands, so it gets a name to hoist under.
+  const anonymousDefault = lexer.parse(code)[1].find((entry) => entry.n === "default" && !entry.ln &&
+    /^\s+(async\s+)?function\b\s*(\*\s*)?\(/.test(code.slice(entry.e)));
+  if (anonymousDefault) {
+    const at = anonymousDefault.e + code.slice(anonymousDefault.e).indexOf("(");
+    code = `${code.slice(0, at)} __fxDefault${code.slice(at)}`;
+  }
   const [entries, exports] = lexer.parse(code);
   let out = "";
   let cursor = 0;
@@ -638,7 +646,8 @@ function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
     const local = entry.ln && IDENTIFIER.test(entry.ln) && declares(entry.ln) ? entry.ln : null;
     return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
   }).join("\n");
-  const result = `"use strict";\n${getters}\n${body}`;
+  const rename = anonymousDefault ? `\nObject.defineProperty(__fxDefault, "name", { value: "default" });` : "";
+  const result = `"use strict";${rename}\n${getters}\n${body}`;
   // Top-level await can't run as CommonJS.
   try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }
   return { code: result };
