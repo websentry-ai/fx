@@ -2035,7 +2035,8 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     if (main) mainModule = module;
     try {
       const run = new Function("exports", "require", "module", "__filename", "__dirname", `${dynamicImports(file, readModule(file))}\n//# sourceURL=file://${file}`);
-      run.call(module.exports, module.exports, module.require, module, file, path.dirname(file));
+      // A converted ES module sees top-level `this` as undefined, as in Node.
+      run.call(converted.has(file) ? undefined : module.exports, module.exports, module.require, module, file, path.dirname(file));
     } catch (error) {
       delete cache[file];
       throw error;
