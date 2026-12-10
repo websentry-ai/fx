@@ -63,6 +63,11 @@ const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 // semver picks the version of every dependency, so it comes from npm with a pinned hash, not from esm.sh.
 const SEMVER_TARBALL = "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz";
 const SEMVER_INTEGRITY = "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==";
+// sucrase turns the ES modules of an import cycle into CommonJS (see "Import cycles" below).
+const SUCRASE_TARBALL = "https://registry.npmjs.org/sucrase/-/sucrase-3.35.1.tgz";
+const SUCRASE_INTEGRITY = "sha512-DhuTmvZWux4H1UOnWMB3sk0sbaCVOoQZjv8u1rDoTV0HTdGem9hkAZtl4JZy8P2z4Bg0nT+YMeOFyVr4zcG5Tw==";
+const TS_INTERFACE_CHECKER_TARBALL = "https://registry.npmjs.org/ts-interface-checker/-/ts-interface-checker-0.1.13.tgz";
+const TS_INTERFACE_CHECKER_INTEGRITY = "sha512-Y/arvbn+rrz3JCKl9C4kVNfTfSm2/mEp5FSz5EsZSANGPSlQrpRI5M4PKF+mJnE52jOO90PnPSc3Ur3bTQw0gA==";
 const isNodeResolved = (name) => name.startsWith("@modelcontextprotocol/");
 
 function splitSpecifier(specifier) {
@@ -558,27 +563,180 @@ async function unpackTarball(url, integrity, fs, root) {
   unpackTar(tar, fs, root);
 }
 
-// semver's CommonJS files, run from memory with relative requires only (it has no dependencies).
-async function loadSemver() {
+// CommonJS packages the host itself runs, from memory: each is pinned by version
+// and hash, and requires only its own files, the other pinned packages, and the
+// names in `unused`, which it loads but never calls.
+async function loadPinned(packages, entry, unused = []) {
   const files = new Map();
-  const sink = { mkdirSync() {}, writeFileSync: (path, data) => files.set(path, new TextDecoder().decode(data)) };
-  await unpackTarball(SEMVER_TARBALL, SEMVER_INTEGRITY, sink, "");
+  const mains = new Map();
+  for (const { name, tarball, integrity } of packages) {
+    const sink = { mkdirSync() {}, writeFileSync: (path, data) => files.set(`/${name}${path}`, new TextDecoder().decode(data)) };
+    await unpackTarball(tarball, integrity, sink, "");
+    mains.set(name, `/${name}/${JSON.parse(files.get(`/${name}/package.json`)).main ?? "index.js"}`);
+  }
   const cache = new Map();
   const load = (path) => {
     if (cache.has(path)) return cache.get(path).exports;
     const module = { exports: {} };
     cache.set(path, module);
     const require = (specifier) => {
-      if (!specifier.startsWith(".")) throw new Error(`semver requires ${specifier}`);
-      const base = new URL(specifier, `file://${path}`).pathname;
+      if (unused.includes(specifier)) {
+        return new Proxy({}, { get(_, key) { if (key === "__esModule") return undefined; throw new Error(`${entry} called ${specifier}, which the host leaves out`); } });
+      }
+      let base;
+      if (specifier.startsWith(".")) base = new URL(specifier, `file://${path}`).pathname;
+      else if (mains.has(specifier)) base = mains.get(specifier);
+      else throw new Error(`${entry} requires ${specifier}`);
       const found = [base, `${base}.js`, `${base}.json`, `${base}/index.js`].find((candidate) => files.has(candidate));
-      if (!found) throw new Error(`semver has no ${specifier} from ${path}`);
+      if (!found) throw new Error(`${entry} has no ${specifier} from ${path}`);
       return found.endsWith(".json") ? JSON.parse(files.get(found)) : load(found);
     };
     new Function("exports", "require", "module", files.get(path))(module.exports, require, module);
     return module.exports;
   };
-  return load("/index.js");
+  return load(mains.get(entry));
+}
+const loadSemver = () => loadPinned([{ name: "semver", tarball: SEMVER_TARBALL, integrity: SEMVER_INTEGRITY }], "semver");
+// sucrase loads source maps and token printing it is never asked for.
+const loadSucrase = () => loadPinned([
+  { name: "sucrase", tarball: SUCRASE_TARBALL, integrity: SUCRASE_INTEGRITY },
+  { name: "ts-interface-checker", tarball: TS_INTERFACE_CHECKER_TARBALL, integrity: TS_INTERFACE_CHECKER_INTEGRITY },
+], "sucrase", ["@jridgewell/gen-mapping", "lines-and-columns"]);
+
+// The CommonJS form of an ES module in an import cycle (see "Import cycles" in
+// start), or null if it can't run as one. `imports` maps each static specifier
+// to the file it resolved to. sucrase errors are thrown.
+// A default-exported function declaration that starts at index (after
+// "default"), skipping whitespace and comments: where its keywords end and
+// its name, or null when the export is something else.
+function defaultFunctionDeclaration(code, index) {
+  const skip = () => {
+    for (;;) {
+      const gap = code.slice(index).match(/^(\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/)/);
+      if (!gap) return;
+      index += gap[0].length;
+    }
+  };
+  const word = (text) => {
+    skip();
+    if (!code.startsWith(text, index) || /[\w$]/.test(code[index + text.length] ?? "")) return false;
+    index += text.length;
+    return true;
+  };
+  const start = index;
+  if (!word("async")) index = start;
+  if (!word("function")) return null;
+  let keywordsEnd = index;
+  skip();
+  const generator = code[index] === "*";
+  if (generator) { index += 1; keywordsEnd = index; skip(); }
+  const name = code.slice(index).match(/^[A-Za-z_$][\w$]*/)?.[0] ?? null;
+  if (!name) skip();
+  return name || code[index] === "(" ? { keywordsEnd, name, generator } : null;
+}
+
+function cycleModuleToCommonJs(code, { file, imports, lexer, sucrase }) {
+  // A default-exported function is hoisted like any declaration, but sucrase
+  // assigns an anonymous or generator one where it stands. Such a function
+  // becomes a plain declaration under a name, exported at the end.
+  const hoisted = new Set();
+  let anonymous = false;
+  const defaultExport = lexer.parse(code)[1].find((entry) => entry.n === "default");
+  const declaration = defaultExport ? defaultFunctionDeclaration(code, defaultExport.e) : null;
+  const exportStart = defaultExport ? code.lastIndexOf("export", defaultExport.s) : -1;
+  if (declaration && exportStart >= 0 && (!declaration.name || declaration.generator)) {
+    anonymous = !declaration.name;
+    const name = declaration.name ?? "__fxDefault";
+    hoisted.add(name);
+    code = code.slice(0, exportStart) + code.slice(defaultExport.e, declaration.keywordsEnd) +
+      (anonymous ? ` ${name}` : "") + code.slice(declaration.keywordsEnd) + `\nexport { ${name} as default };`;
+  }
+  const [entries, exports] = lexer.parse(code);
+  let out = "";
+  let cursor = 0;
+  const importedLocals = new Set();
+  for (const entry of entries) {
+    if (entry.d === -2) {
+      out += code.slice(cursor, entry.s) +
+        `({ url: ${JSON.stringify(`file://${file}`)}, filename: ${JSON.stringify(file)}, dirname: ${JSON.stringify(file.slice(0, file.lastIndexOf("/")) || "/")} })`;
+      cursor = entry.e;
+    } else if (entry.d === -1 && entry.n !== undefined) {
+      for (const name of importBindings(code.slice(entry.ss, entry.s - 1))) importedLocals.add(name);
+      // Each import names the file it resolved to as an ES module, so require
+      // never picks a package's CommonJS build instead.
+      if (imports.has(entry.n)) {
+        out += code.slice(cursor, entry.s - 1) + JSON.stringify(imports.get(entry.n));
+        cursor = entry.e + 1;
+      }
+    }
+  }
+  out += code.slice(cursor);
+  const body = sucrase.transform(out, { transforms: ["imports"], keepUnusedImports: true, preserveDynamicImport: true, disableESTransforms: true, production: true }).code;
+  // Each export is a property from the start, as an import of it would see.
+  // sucrase writes exported variables only to `exports`, so the setter keeps
+  // the value and refreshes ES modules outside the cycle. A hoisted function
+  // or a class reads its own binding until sucrase's `exports.x = x` runs.
+  const declares = (name) => new RegExp(`(^|[\\s;})])(function\\s*\\*?\\s*|class\\s+)${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(body);
+  const own = exports.filter((entry) => !(entry.ln && importedLocals.has(entry.ln)));
+  const getters = own.map((entry, i) => {
+    const local = entry.ln && IDENTIFIER.test(entry.ln) && (hoisted.has(entry.ln) || declares(entry.ln)) ? entry.ln : null;
+    return `let __fxExport${i}, __fxExportSet${i} = false; Object.defineProperty(exports, ${JSON.stringify(entry.n)}, { enumerable: true, configurable: true, get: () => __fxExportSet${i} ? __fxExport${i} : ${local ? `(() => { try { return ${local}; } catch {} })()` : "undefined"}, set(value) { __fxExport${i} = value; __fxExportSet${i} = true; self.refreshCycleBindings?.(); } });`;
+  }).join("\n");
+  const rename = anonymous ? `\nObject.defineProperty(__fxDefault, "name", { value: "default" });` : "";
+  const result = `"use strict";${rename}\n${getters}\n${body}`;
+  // Top-level await can't run as CommonJS.
+  try { new Function("exports", "require", "module", "__filename", "__dirname", result); } catch { return null; }
+  return { code: result };
+}
+
+// The local names an import binds, from its text before the specifier:
+// d, * as ns, { a, b as c }.
+function importBindings(clause) {
+  const match = /^\s*import\s+([\s\S]*?)\s*from\s*$/.exec(clause.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " "));
+  if (!match) return [];
+  const names = [];
+  const rest = match[1].replace(/\{([^}]*)\}/, (_, inner) => {
+    for (const part of inner.split(",")) names.push(part.trim().split(/\s+as\s+/).at(-1).trim());
+    return "";
+  });
+  for (const part of rest.split(",")) names.push(part.trim().replace(/^\*\s*as\s+/, ""));
+  return names.filter((name) => IDENTIFIER.test(name));
+}
+
+// Tarjan's strongly connected components of an import graph (file -> Set of
+// files): each cycle's files.
+function cyclesOf(graph) {
+  const index = new Map();
+  const low = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const cycles = [];
+  let next = 0;
+  for (const root of graph.keys()) {
+    if (index.has(root)) continue;
+    const work = [[root, [...graph.get(root)]]];
+    index.set(root, next); low.set(root, next++); stack.push(root); onStack.add(root);
+    while (work.length) {
+      const [file, edges] = work.at(-1);
+      if (edges.length) {
+        const to = edges.pop();
+        if (!graph.has(to)) continue;
+        if (!index.has(to)) {
+          index.set(to, next); low.set(to, next++); stack.push(to); onStack.add(to);
+          work.push([to, [...graph.get(to)]]);
+        } else if (onStack.has(to)) low.set(file, Math.min(low.get(file), index.get(to)));
+        continue;
+      }
+      work.pop();
+      if (work.length) low.set(work.at(-1)[0], Math.min(low.get(work.at(-1)[0]), low.get(file)));
+      if (low.get(file) !== index.get(file)) continue;
+      const members = [];
+      let member;
+      do { member = stack.pop(); onStack.delete(member); members.push(member); } while (member !== file);
+      if (members.length > 1 || graph.get(file).has(file)) cycles.push(members);
+    }
+  }
+  return cycles;
 }
 
 async function start({ pkg, version, env, args }) {
@@ -1500,14 +1658,84 @@ ${exportsOf("d", names.filter((n) => IDENTIFIER.test(n) && n !== "default"))}`);
     return !(packageShims[name] && subpath === ".");
   };
 
-  // A blob URL exists only once its code does, so an import cycle cannot name
-  // the module it returns to. The back edge imports a stand-in instead: one
-  // variable per export of that module, filled in from its namespace once it
-  // has run. A dynamic import of a file on the disk is resolved when it runs.
+  // Import cycles. A blob URL exists only once its code does, so ES modules in a
+  // cycle cannot import each other by URL. Before a module loads, the static
+  // imports it reaches are scanned, and the modules of each cycle become
+  // CommonJS: their imports read the other module's exports object when used,
+  // as live bindings do, and its hoisted functions exist before it runs. A
+  // cycle sucrase cannot convert (top-level await) falls back to stand-ins.
+  const converted = new Map();
   const readModule = (file) => {
+    if (converted.has(file)) return converted.get(file).code;
     const code = fs.readFileSync(file, "utf8");
     return code.startsWith("#!") ? `//${code}` : code;
   };
+  // The files a module's static imports resolve to, by specifier. Each import
+  // is located, and its own imports scanned, before the next one, in the order
+  // loading uses: a package can rely on a dependency an earlier import installed.
+  const locateImports = async (file, onFound) => {
+    const found = new Map();
+    if (file.endsWith(".json") || isCommonJs(file)) return found;
+    const code = readModule(file);
+    let imports;
+    try { [imports] = lexer.parse(code); } catch { return found; }
+    for (const entry of imports) {
+      if (entry.d !== -1 || entry.n === undefined || found.has(entry.n)) continue;
+      let where;
+      try {
+        where = await locate(file, entry.n, code.slice(entry.ss, entry.se));
+      } catch {
+        // A specifier that doesn't resolve fails again, with its error, when the module loads.
+        continue;
+      }
+      if (!where.file) continue;
+      found.set(entry.n, where.file);
+      await onFound(where.file);
+    }
+    return found;
+  };
+  let sucrase;
+  // The CommonJS form of an ES module in a cycle, or null if it can't run as one.
+  const toCommonJs = async (file, imports) => {
+    try {
+      return cycleModuleToCommonJs(readModule(file), { file, imports, lexer, sucrase: await (sucrase ??= loadSucrase()) });
+    } catch (error) {
+      console.warn(`fx-mcp-host: ${file} is in an import cycle and could not become CommonJS: ${error?.message ?? error}`);
+      return null;
+    }
+  };
+  self.cycleBindings = new Map();
+  // Any write refreshes every converted module's copies: a module can re-export
+  // another module's binding, which its own setters never see change.
+  self.refreshCycleBindings = () => { for (const refresh of self.cycleBindings.values()) refresh(); };
+  // A cycle only reaches modules scanned with it, so each new root scans once.
+  const scanned = new Set();
+  const scanCycles = async (root) => {
+    if (scanned.has(root)) return;
+    const graph = new Map();
+    const imports = new Map();
+    const visit = async (file) => {
+      if (scanned.has(file) || graph.has(file)) return;
+      const modules = new Set();
+      graph.set(file, modules);
+      imports.set(file, await locateImports(file, async (to) => {
+        if (to.endsWith(".json") || isCommonJs(to)) return;
+        modules.add(to);
+        await visit(to);
+      }));
+    };
+    await visit(root);
+    for (const members of cyclesOf(graph)) {
+      const forms = await Promise.all(members.map((file) => toCommonJs(file, imports.get(file))));
+      // Half a cycle as CommonJS would wait on the other half, so it converts whole or not at all.
+      if (forms.every(Boolean)) members.forEach((file, i) => converted.set(file, forms[i]));
+    }
+    for (const file of graph.keys()) scanned.add(file);
+  };
+
+  // The back edge of a cycle that stays ES modules imports a stand-in: one
+  // variable per export of that module, filled in from its namespace once it
+  // has run. A dynamic import of a file on the disk is resolved when it runs.
   const standIns = new Map();
   self.fillStandIn = new Map();
   // Export names of a file on the disk, with the names `export * from` brings in.
@@ -1549,6 +1777,7 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
       const next = [...chain, file];
       loaded.set(file, (async () => {
         if (file.endsWith(".json")) return blobUrl(`export default ${JSON.stringify(JSON.parse(fs.readFileSync(file, "utf8")))};`);
+        await scanCycles(file);
         if (isCommonJs(file)) return commonJsModule(file, next);
         const code = readModule(file);
         if (/\bcreateRequire\b/.test(code)) await prepare(file, code, next, true);
@@ -1619,7 +1848,7 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
   const cache = Object.create(null);
   let mainModule;
   const isCommonJs = (file) => {
-    if (file.endsWith(".cjs")) return true;
+    if (converted.has(file) || file.endsWith(".cjs")) return true;
     if (file.endsWith(".mjs") || file.endsWith(".json")) return false;
     for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
       if (isFile(`${dir}/package.json`)) {
@@ -1733,6 +1962,26 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     if (!prepared.has(file)) prepared.set(file, Promise.resolve().then(() => prepare(file, readModule(file), [...chain, file])));
     return prepared.get(file);
   };
+  // As in Node, an ES import of CommonJS takes module.exports as its default,
+  // even when it is marked __esModule, so a converted import sees it that way.
+  const commonJsViews = new WeakMap();
+  const commonJsForConverted = (value) => {
+    if ((typeof value !== "object" && typeof value !== "function") || value === null) return { __esModule: true, default: value };
+    if (!commonJsViews.has(value)) {
+      commonJsViews.set(value, new Proxy(Object.create(null), {
+        get: (_, key) => key === "__esModule" ? true : key === "default" ? value : value[key],
+        has: (_, key) => key === "__esModule" || key === "default" || key in value,
+        ownKeys: () => [...new Set(["__esModule", "default", ...Reflect.ownKeys(value)])],
+        getOwnPropertyDescriptor: (_, key) => {
+          if (key === "__esModule") return { configurable: true, enumerable: false, value: true };
+          if (key === "default") return { configurable: true, enumerable: true, value };
+          const own = Reflect.getOwnPropertyDescriptor(value, key);
+          return own && { configurable: true, enumerable: own.enumerable, value: value[key] };
+        },
+      }));
+    }
+    return commonJsViews.get(value);
+  };
   const createRequire = (from) => {
     const require = (id) => {
       if (typeof id !== "string") throw new TypeError("The \"id\" argument must be of type string");
@@ -1751,10 +2000,16 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
         cache[key] ??= { id: key, filename: key, loaded: true, exports: JSON.parse(fs.readFileSync(key, "utf8")) };
         return cache[key].exports;
       }
-      if (target.file && isCommonJs(target.file)) return runCommonJs(target.file, from);
+      if (target.file && isCommonJs(target.file)) {
+        const value = runCommonJs(target.file, from);
+        return converted.has(from) && !converted.has(target.file) ? commonJsForConverted(value) : value;
+      }
       const loaded = namespaces.get(key);
       if (!loaded || !("ns" in loaded)) throw Object.assign(new Error(`require("${id}") was not loaded before the code ran`), { code: "MODULE_NOT_FOUND" });
-      return target.url ? interop(loaded.ns) : loaded.ns;
+      if (target.url) return interop(loaded.ns);
+      // A converted import reads `default` from an ES module only when it is marked as one.
+      if (converted.has(from)) return loaded.esModule ??= Object.defineProperties({}, Object.fromEntries([["__esModule", { value: true }], ...Object.keys(loaded.ns).map((name) => [name, { enumerable: true, get: () => loaded.ns[name] }])]));
+      return loaded.ns;
     };
     // As in Node, resolving a package that isn't installed throws, so code
     // that probes for an optional package takes its fallback.
@@ -1794,7 +2049,8 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     if (main) mainModule = module;
     try {
       const run = new Function("exports", "require", "module", "__filename", "__dirname", `${dynamicImports(file, readModule(file))}\n//# sourceURL=file://${file}`);
-      run.call(module.exports, module.exports, module.require, module, file, path.dirname(file));
+      // A converted ES module sees top-level `this` as undefined, as in Node.
+      run.call(converted.has(file) ? undefined : module.exports, module.exports, module.require, module, file, path.dirname(file));
     } catch (error) {
       delete cache[file];
       throw error;
@@ -1809,15 +2065,26 @@ self.fillStandIn.set(${key}, (ns) => { ${names.map((name, i) => `if (${JSON.stri
     await prepareCommonJs(file, chain.at(-1) === file ? chain.slice(0, -1) : chain);
     const value = runCommonJs(file);
     self.commonJsExports.set(file, value);
+    const key = JSON.stringify(file);
+    if (converted.has(file)) {
+      // An ES module in a cycle keeps its own exports, default included, and
+      // they stay live: every write to an export of a converted module
+      // refreshes every converted module's copies.
+      const names = Object.keys(value).filter((name) => name === "default" || IDENTIFIER.test(name));
+      return blobUrl(`const m = self.commonJsExports.get(${key});
+${names.map((name, i) => `let _e${i} = m[${JSON.stringify(name)}];`).join("\n")}
+export { ${names.map((name, i) => `_e${i} as ${name}`).join(", ")} };
+self.cycleBindings.set(${key}, () => { ${names.map((name, i) => `_e${i} = m[${JSON.stringify(name)}];`).join(" ")} });`);
+    }
     const names = value !== null && (typeof value === "object" || typeof value === "function")
       ? Object.keys(value).filter((name) => IDENTIFIER.test(name) && name !== "default")
       : [];
-    const key = JSON.stringify(file);
     return blobUrl(`const m = self.commonJsExports.get(${key});
 export default m;
 ${exportsOf("m", names)}`);
   };
 
+  await scanCycles(entryPath);
   if (isCommonJs(entryPath)) {
     await prepareCommonJs(entryPath, []);
     runCommonJs(entryPath, undefined, true);

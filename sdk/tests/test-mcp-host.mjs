@@ -248,6 +248,108 @@ assert.equal(interop(mixed), mixed);
 const noDefault = { named: 3 };
 assert.equal(interop(noDefault), noDefault);
 
+// The host's own pinned packages load from memory: relative files, the other
+// pinned packages and JSON resolve, and a name in `unused` throws when used.
+function tarball(files) {
+  const blocks = Object.entries(files).map(([name, contents]) => tarEntry(`package/${name}`, contents).subarray(0, -512));
+  const tar = new Uint8Array(blocks.reduce((size, block) => size + block.length, 1024));
+  let offset = 0;
+  for (const block of blocks) { tar.set(block, offset); offset += block.length; }
+  return gzipSync(tar);
+}
+const pinned = {
+  "https://registry.example/one.tgz": tarball({
+    "package.json": JSON.stringify({ main: "lib/main.js" }),
+    "lib/main.js": 'const helper = require("./helper"); const two = require("two"); const meta = require("../package.json"); const left = require("left-out"); module.exports = { value: helper.value + two.value, main: meta.main, left };',
+    "lib/helper.js": "exports.value = 40;",
+  }),
+  "https://registry.example/two.tgz": tarball({ "package.json": "{}", "index.js": "exports.value = 2;" }),
+};
+const sri = async (bytes) => `sha512-${Buffer.from(await webcrypto.subtle.digest("SHA-512", bytes)).toString("base64")}`;
+const pinnedContext = vm.createContext({
+  Blob, DecompressionStream, Map, Set, TextDecoder, TextEncoder, Uint8Array, URL, Proxy, JSON,
+  crypto: webcrypto,
+  fetch: async (url, init) => {
+    assert.equal(init?.integrity, await sri(pinned[url]), "pinned tarballs are fetched with their integrity");
+    return new Response(pinned[url]);
+  },
+  self: {},
+});
+vm.runInContext(workerSource, pinnedContext);
+const one = await vm.runInContext("loadPinned", pinnedContext)([
+  { name: "one", tarball: "https://registry.example/one.tgz", integrity: await sri(pinned["https://registry.example/one.tgz"]) },
+  { name: "two", tarball: "https://registry.example/two.tgz", integrity: await sri(pinned["https://registry.example/two.tgz"]) },
+], "one", ["left-out"]);
+assert.equal(one.value, 42);
+assert.equal(one.main, "lib/main.js");
+assert.equal(one.left.__esModule, undefined, "an unused package looks like CommonJS");
+assert.throws(() => one.left.anything, /one called left-out, which the host leaves out/);
+for (const name of ["SEMVER", "SUCRASE", "TS_INTERFACE_CHECKER"]) {
+  assert.match(vm.runInContext(`${name}_INTEGRITY`, context), /^sha512-/, `${name} is pinned by hash`);
+}
+
+// Import cycles: the cycles of an import graph, and the CommonJS form of their
+// ES modules, run here the way the worker requires them.
+const cyclesOf = vm.runInContext("cyclesOf", context);
+const graph = new Map([["/a", new Set(["/b"])], ["/b", new Set(["/a", "/c"])], ["/c", new Set(["/c"])], ["/d", new Set(["/a"])]]);
+assert.equal(JSON.stringify(cyclesOf(graph).map((members) => members.sort()).sort()), JSON.stringify([["/a", "/b"], ["/c"]]));
+const npmContext = vm.createContext({
+  Blob, DecompressionStream, Map, Set, TextDecoder, TextEncoder, Uint8Array, URL, Proxy, JSON, WebAssembly, Buffer, atob,
+  crypto: webcrypto,
+  fetch,
+  self: { cycleBindings: new Map() },
+});
+vm.runInContext(workerSource, npmContext);
+const pinnedPackage = (name, version, integrity) => ({ name, tarball: `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`, integrity });
+const [sucrase, lexer] = await Promise.all([
+  vm.runInContext("loadSucrase()", npmContext),
+  vm.runInContext("loadPinned", npmContext)([pinnedPackage("es-module-lexer", "1.7.0", "sha512-jEQoCwk8hyb2AZziIOLhDqpm5+2ww5uIE6lkO/6jcOCusfk6LhMHpXXfBLXTZ7Ydyt0j4VoUQv6uGNYbdW+kBA==")], "es-module-lexer"),
+]);
+await lexer.init;
+const toCommonJs = vm.runInContext("cycleModuleToCommonJs", npmContext);
+const sources = {
+  "/a.js": 'import { fromB, readLate } from "./b.js";\nexport function helper() { return "helper-from-a"; }\nexport let counter = 0;\nexport function bump() { counter += 1; }\nexport default "default-a";\nexport const check = () => `B_INIT=${fromB} LATE=${readLate()}`;',
+  "/d.js": 'import { fromD } from "./e.js";\nexport default function /* hoisted */ () { return "d-default"; }\nexport const seen = () => fromD;',
+  "/e.js": 'import run from "./d.js";\nexport const fromD = run();',
+  "/g.js": 'import { fromG } from "./h.js";\nexport function h() { return "local-h"; }\nexport const seenG = () => fromG;',
+  "/h.js": 'import { h } from "./g.js";\nexport const fromG = h();',
+  "/b.js": 'import def, { helper, counter } from "./a.js";\nimport { basename } from "node:path";\nexport const fromB = `${helper()}@${basename("/x/b.js")}`;\nexport const readLate = () => `${def}/${counter}`;\nexport var Method;\n(function (Method) { Method.GET = "get"; })(Method || (Method = {}));\nexport const meta = import.meta.filename;',
+};
+const resolved = new Map([["./a.js", "/a.js"], ["./b.js", "/b.js"], ["./d.js", "/d.js"], ["./e.js", "/e.js"], ["./g.js", "/g.js"], ["./h.js", "/h.js"]]);
+const forms = Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, toCommonJs(code, { file, imports: resolved, lexer, sucrase })]));
+const cache = new Map();
+const requireCycle = (file) => {
+  if (file === "node:path") return { basename: (name) => name.split("/").at(-1) };
+  if (cache.has(file)) return cache.get(file).exports;
+  const module = { exports: {} };
+  cache.set(file, module);
+  vm.runInContext(`(function (exports, require, module) {${forms[file].code}\n})`, npmContext)(module.exports, requireCycle, module);
+  return module.exports;
+};
+const a = requireCycle("/a.js");
+const b = requireCycle("/b.js");
+let refreshes = 0;
+npmContext.self.refreshCycleBindings = () => { refreshes += 1; };
+a.bump();
+assert.equal(a.counter, 1, "an exported let is live");
+assert.ok(refreshes > 0, "a write to an export refreshes the ES module copies of every converted module");
+assert.equal(a.check(), "B_INIT=helper-from-a@b.js LATE=default-a/1", "a hoisted function exists before its module runs, as in Node");
+assert.equal(b.Method.GET, "get", "an exported var is written through exports");
+assert.equal(b.meta, "/b.js", "import.meta names the file");
+const d = requireCycle("/d.js");
+assert.equal(d.seen(), "d-default", "an anonymous default function is hoisted, as in Node");
+assert.equal(d.default.name, "default", "an anonymous default function keeps the name default");
+assert.equal(requireCycle("/g.js").seenG(), "local-h", "a hoisted function named like an import's file is still hoisted");
+for (const source of ['export default async /* a */ function // b\n* /* c */ () { yield 1; }', 'export default function* named() { yield 1; }']) {
+  const form = toCommonJs(`import "./a.js";\n${source}`, { file: "/f.js", imports: resolved, lexer, sucrase });
+  const module = { exports: {} };
+  let during;
+  vm.runInContext(`(function (exports, require, module) {${form.code}\n})`, npmContext)(module.exports, () => { during = typeof module.exports.default; return {}; }, module);
+  assert.equal(during, "function", `a generator default is hoisted while its imports load: ${source}`);
+  assert.equal(typeof module.exports.default, "function", `a generator default stays exported: ${source}`);
+}
+assert.equal(toCommonJs('import "./a.js";\nawait 1;\nexport const x = 1;', { file: "/c.js", imports: resolved, lexer, sucrase }), null, "top-level await stays an ES module");
+
 const diagnostics = await import(`data:text/javascript,${encodeURIComponent(vm.runInContext("DIAGNOSTICS_CHANNEL_SHIM", context))}`);
 const seen = [];
 diagnostics.subscribe("fx:test", (message, name) => seen.push([message, name]));
