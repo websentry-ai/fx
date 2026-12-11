@@ -404,6 +404,14 @@ assert.equal(+pending, pendingId, "refresh() keeps the timer's number, as in Nod
 timerScope.clearTimeout(pendingId);
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.equal(fired, 2, "clearing by the number from before refresh() stops the refreshed timer");
+let receiver;
+const self = timerScope.setTimeout(function () { receiver = this; }, 5);
+let selfTicks = 0;
+const selfInterval = timerScope.setInterval(function () { selfTicks += 1; if (selfTicks === 2) timerScope.clearInterval(this); }, 5);
+await new Promise((resolve) => setTimeout(resolve, 40));
+assert.equal(receiver, self, "a timeout's callback gets the timer as this, as in Node");
+assert.equal(selfTicks, 2, "an interval's callback gets the timer as this, so it can clear itself");
+timerScope.clearInterval(selfInterval);
 
 const relaySource = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)?.[1];
 assert.ok(relaySource, "MCP relay source is present");

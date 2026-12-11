@@ -763,9 +763,10 @@ function nodeTimers(scope) {
     const nativeClear = scope[clear].bind(scope);
     scope[set] = (callback, delay, ...args) => {
       let referenced = true;
-      const run = repeats || typeof callback !== "function"
+      // Node calls a timer's callback with the Timeout as `this`.
+      const run = typeof callback !== "function"
         ? callback
-        : (...values) => { live.delete(timer.id); return callback(...values); };
+        : (...values) => { if (!repeats) live.delete(timer.id); return callback.apply(timer, values); };
       const timer = {
         ref() { referenced = true; return this; },
         unref() { referenced = false; return this; },
