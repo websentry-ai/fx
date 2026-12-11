@@ -753,6 +753,41 @@ function cyclesOf(graph) {
   return cycles;
 }
 
+// Node's timers return a Timeout that servers call unref() or refresh() on; a
+// worker's return a number. These wrap the worker's, and clear either kind.
+function nodeTimers(scope) {
+  // The number a timer converts to stays the same across refresh(), as in Node.
+  const live = new Map();
+  for (const [set, clear, repeats] of [["setTimeout", "clearTimeout", false], ["setInterval", "clearInterval", true]]) {
+    const nativeSet = scope[set].bind(scope);
+    const nativeClear = scope[clear].bind(scope);
+    scope[set] = (callback, delay, ...args) => {
+      let referenced = true;
+      const run = repeats || typeof callback !== "function"
+        ? callback
+        : (...values) => { live.delete(timer.id); return callback(...values); };
+      const timer = {
+        ref() { referenced = true; return this; },
+        unref() { referenced = false; return this; },
+        hasRef: () => referenced,
+        refresh() { nativeClear(this.handle); this.handle = nativeSet(run, delay, ...args); live.set(this.id, this); return this; },
+        close() { scope[clear](this); return this; },
+        [Symbol.toPrimitive]() { return this.id; },
+      };
+      timer.handle = nativeSet(run, delay, ...args);
+      timer.id = Number(timer.handle);
+      live.set(timer.id, timer);
+      return timer;
+    };
+    scope[clear] = (value) => {
+      const timer = value !== null && typeof value === "object" && "handle" in value ? value : live.get(Number(value));
+      if (!timer) return nativeClear(value);
+      live.delete(timer.id);
+      nativeClear(timer.handle);
+    };
+  }
+}
+
 async function start({ pkg, version, env, args }) {
   const envEntries = env && typeof env === "object" && !Array.isArray(env) ? Object.entries(env) : null;
   if (
@@ -870,6 +905,7 @@ async function start({ pkg, version, env, args }) {
       if (immediate != null) immediates.delete(typeof immediate === "object" ? immediate.id : Number(immediate));
     };
   }
+  nodeTimers(globalThis);
   proc.env = { ...env };
   // esm.sh's process reports no Node version and leaves some calls out. Its
   // version and versions are getters, so they are redefined, not assigned.
